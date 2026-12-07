@@ -56,7 +56,7 @@ else:
 
 @st.cache_data(ttl=60, show_spinner=False)
 def tabellen(_db_naam: str, versie: int) -> dict[str, pd.DataFrame]:
-    return {t: pd.DataFrame(db.lees(t)) for t in ["products", "batches", "voorraad_mutaties", "kanalen", "instellingen", "afwerking", "kosten"]}
+    return {t: pd.DataFrame(db.lees(t)) for t in ["products", "batches", "voorraad_mutaties", "kanalen", "instellingen", "afwerking", "kosten", "materialen"]}
 
 
 def ververs():
@@ -74,15 +74,22 @@ for kol in ["tht", "ph", "liters", "uitvoerder", "corrigerende_maatregel", "noti
         batches[kol] = None
 mutaties = T["voorraad_mutaties"]
 if mutaties.empty:
-    mutaties = pd.DataFrame(columns=["id", "datum", "sku", "batch_code", "aantal", "reden", "notitie"])
+    mutaties = pd.DataFrame(columns=["id", "datum", "sku", "batch_code", "aantal", "reden", "notitie", "relatie"])
+if "relatie" not in mutaties:
+    mutaties["relatie"] = None
 kanalen = T["kanalen"] if not T["kanalen"].empty else pd.DataFrame(columns=["contact_naam", "kanaal"])
 AFWERKING = T["afwerking"] if not T["afwerking"].empty else pd.DataFrame(
     columns=["id", "datum", "sku", "batch_code", "aantal", "redenen", "notitie", "afgerond", "afgerond_op"])
 OPEN_AFWERKING = AFWERKING[~AFWERKING["afgerond"].astype(bool) & (AFWERKING["aantal"] > 0)] if not AFWERKING.empty else AFWERKING
 KOSTEN = T["kosten"] if not T["kosten"].empty else pd.DataFrame(
-    columns=["id", "datum", "leverancier", "categorie", "omschrijving", "factuurnummer", "bedrag_excl", "btw_pct", "notitie"])
+    columns=["id", "datum", "leverancier", "categorie", "omschrijving", "factuurnummer", "bedrag_excl", "btw_pct", "notitie",
+             "batch_code"])
+if "batch_code" not in KOSTEN:
+    KOSTEN["batch_code"] = None
 KOSTEN["datum"] = pd.to_datetime(KOSTEN["datum"]).dt.date
 KOSTEN["bedrag_excl"] = pd.to_numeric(KOSTEN["bedrag_excl"]).fillna(0.0)
+MATERIALEN = T["materialen"] if not T["materialen"].empty else pd.DataFrame(
+    columns=["id", "naam", "sku", "per_fles", "voorraad", "geteld_op", "levertijd_dagen", "bestelgrootte"])
 REDENEN = ["Sticker voorkant", "Etiket achterkant", "Dop", "Sluitzegel", "THT-stempel", "Batchcode", "Verpakking", "Anders"]
 
 
@@ -128,6 +135,9 @@ def haal_verkopen(demo: bool, versie: int, concepten: bool) -> tuple[pd.DataFram
     delen, meldingen = [], []
     if not webshop.empty and not geheim("SHOPIFY_SHOP"):
         webshop["bron"] = "webshop"
+        if "klant_id" not in webshop:
+            webshop["klant_id"] = ""
+        webshop["klant_id"] = webshop["klant_id"].fillna("")
         delen.append(webshop[bronnen.KOLOMMEN])
         meldingen.append(f"Shopify: {webshop['order_id'].nunique()} orders uit exports, "
                          f"t/m {pd.to_datetime(webshop['datum']).max():%d-%m-%Y}")
@@ -193,6 +203,11 @@ VOORRAAD = logica.voorraad_per_sku(B)
 SNELHEID = logica.verkoopsnelheid(FLESSEN)
 
 
+def materiaal_status() -> pd.DataFrame:
+    plan = logica.productieplanning(VOORRAAD, SNELHEID, producten, batches, INST)
+    return logica.materialen_status(MATERIALEN, batches, SNELHEID, plan, float(INST.get("materiaal_marge_weken", 3)))
+
+
 def euro(x: float) -> str:
     return f"€ {x:,.0f}".replace(",", ".")
 
@@ -227,6 +242,24 @@ def pagina_overzicht():
     actief = FLESSEN[(FLESSEN["kanaal"].isin(["retailer", "groothandel"])) & (FLESSEN["datum"] >= vandaag - timedelta(days=90))]
     k[3].metric("Actieve verkooppunten (90 d)", actief["klant"].nunique())
 
+    tv = logica.target_voortgang(REGELS, INST.get("targets") or [])
+    if not tv.empty:
+        st.subheader("🎯 Targets")
+        cols = st.columns(min(len(tv), 4))
+        for i, t in enumerate(tv.itertuples()):
+            fmt = euro if t.maatstaf == "Omzet (€)" else (lambda x: f"{x:.0f}")
+            naam = t.maatstaf.replace(" (€)", "")
+            with cols[i % len(cols)]:
+                lidwoord = "deze" if t.periode == "maand" else "dit"
+                st.markdown(f"**{naam} {'' if t.kanaal == 'alle' else t.kanaal} {lidwoord} {t.periode}**")
+                st.progress(min(t.pct / 100, 1.0), text=f"{fmt(t.waarde)} van {fmt(t.doel)} ({t.pct:.0f}%)")
+                if t.pct >= 100:
+                    st.caption("🎉 Gehaald")
+                elif t.prognose >= t.doel * 0.95:
+                    st.caption(f"✅ Op koers · prognose {fmt(t.prognose)}")
+                else:
+                    st.caption(f"⚠️ Achter · prognose {fmt(t.prognose)} ({t.verwacht_pct:.0f}% van de {t.periode} voorbij)")
+
     st.subheader("Voorraad")
     cols = st.columns(len(producten))
     for col, p in zip(cols, producten.itertuples()):
@@ -251,6 +284,12 @@ def pagina_overzicht():
                 st.success(f"Nog ~{weken:.0f} weken ({per_week:.0f}/week)", icon="✅")
 
     meldingen = []
+    ms = materiaal_status()
+    for r in (ms[ms["status"].str.startswith(("🔴", "🟠"))].itertuples() if not ms.empty else []):
+        wanneer = "nu" if r.bestel_voor is None or r.bestel_voor <= vandaag else f"vóór {r.bestel_voor:%d-%m}"
+        meldingen.append(f"📦 **{r.naam}** bestellen ({wanneer}): nog ~{r.voorraad:.0f}, genoeg voor "
+                         + (f"~{r.weken:.0f} weken" if r.weken is not None else "—")
+                         + (" · niet genoeg voor de volgende batch" if "batch" in r.status else "") + ".")
     for r in B.itertuples():
         if r.status == "quarantaine":
             meldingen.append(f"🧪 Batch **{r.code}** ({NAAM[r.sku]}) staat in quarantaine.")
@@ -475,7 +514,8 @@ def pagina_voorraad():
                                      "batch": st.column_config.SelectboxColumn("Batch", options=nummers, required=True),
                                      "tht": st.column_config.DateColumn("THT", format="DD-MM-YYYY"),
                                      "aantal": st.column_config.NumberColumn("Flessen", min_value=0, step=1, required=True)})
-        st.caption("Meerdere batches van één smaak? Voeg een regel toe (+ onderaan de tabel).")
+        st.caption("Flessen van twee batches van één smaak? Eén regel per batch: voeg een regel toe (+ onderaan de tabel). "
+                   "Verkopen gaan eerst uit de kortste THT; zonder THT eerst uit het laagste batchnummer.")
         if st.button("Telling opslaan", type="primary"):
             t = telling.dropna(subset=["smaak", "batch"])
             t = t[t["batch"].astype(str).str.strip() != ""]
@@ -578,6 +618,8 @@ def pagina_voorraad():
         aantal = c[2].number_input("Aantal", step=1, value=1)
         batch = c[3].selectbox("Batch (optioneel)", [""] + list(batches.loc[batches["sku"] == sku, "code"]))
         notitie = c[4].text_input("Notitie", placeholder="bijv. proefronde Utrecht")
+        relatie = st.text_input("Voor welke winkel? (bij proefflessen)", placeholder="bijv. Groenhart",
+                                help="Zo zie je bij Retailers welke proefflessen tot een klant leidden.")
         st.caption("Bij 'correctie': positief = flessen erbij, negatief = flessen eraf. Bij andere redenen gaan ze er altijd af.")
         if st.form_submit_button("Opslaan", type="primary"):
             n = int(aantal) if reden == "correctie" else -abs(int(aantal))
@@ -585,7 +627,8 @@ def pagina_voorraad():
                 st.error("Aantal mag niet 0 zijn.")
             else:
                 db.voeg_toe("voorraad_mutaties", {"datum": date.today(), "sku": sku, "batch_code": batch or None,
-                                                  "aantal": n, "reden": reden, "notitie": notitie or None})
+                                                  "aantal": n, "reden": reden, "notitie": notitie or None,
+                                                  "relatie": relatie.strip() or None})
                 ververs()
                 st.rerun()
 
@@ -652,6 +695,45 @@ def pagina_sales():
             st.dataframe(niet[["datum", "klant", "omschrijving", "aantal", "omzet_excl"]], hide_index=True, use_container_width=True)
             st.caption("Staat hier een fles tussen? Voeg een zoekwoord toe bij Instellingen → Producten.")
 
+    st.subheader("🔁 Terugkerende webshopklanten")
+    wk = logica.webshop_klanten(REGELS)
+    if not wk:
+        st.info("Hiervoor heeft de cockpit de kolom **Email** uit de Shopify-export nodig. Upload de export gewoon "
+                "volledig: de cockpit maakt van elk e-mailadres een versleutelde code en bewaart géén namen of e-mailadressen. "
+                "Zo zie je wie terugkomt, zonder persoonsgegevens op te slaan.")
+        return
+    k = st.columns(4)
+    k[0].metric("Webshopklanten", wk["klanten"])
+    k[1].metric("Bestelt vaker dan 1×", f"{wk['pct_terugkerend']:.0f}%", f"{wk['terugkerend']} klanten", delta_color="off")
+    k[2].metric("Tijd tot 2e bestelling", f"{wk['dagen_tot_2e']:.0f} dagen" if wk["dagen_tot_2e"] else "—",
+                help="Mediaan: de helft van de terugkerende klanten bestelt binnen zoveel dagen opnieuw.")
+    k[3].metric("Omzet uit herhaalorders", f"{wk['omzet_herhaal_pct']:.0f}%")
+    c1, c2 = st.columns(2)
+    vd = wk["verdeling"].rename(index={5: "5+"}).reset_index()
+    vd.columns = ["orders", "klanten"]
+    vd["orders"] = vd["orders"].astype(str)
+    fig = px.bar(vd, x="orders", y="klanten", title="Aantal bestellingen per klant",
+                 labels={"orders": "Bestellingen", "klanten": "Klanten"}, color_discrete_sequence=["#5B0A63"])
+    fig.update_layout(height=300)
+    c1.plotly_chart(fig, use_container_width=True)
+    nm = wk["nieuw_per_maand"].reset_index()
+    nm.columns = ["maand", "nieuwe klanten"]
+    fig = px.bar(nm, x="maand", y="nieuwe klanten", title="Nieuwe klanten per maand", labels={"maand": ""},
+                 color_discrete_sequence=["#C4161C"])
+    fig.update_layout(height=300)
+    c2.plotly_chart(fig, use_container_width=True)
+    if not wk["cohort"].empty:
+        st.dataframe(wk["cohort"], hide_index=True, use_container_width=True, column_config={
+            "maand": st.column_config.DateColumn("Eerste bestelling in", format="MMM YYYY"),
+            "nieuwe_klanten": "Nieuwe klanten",
+            "terug_binnen_90": st.column_config.ProgressColumn("Binnen 90 dagen terug", format="percent",
+                                                               min_value=0, max_value=1)})
+        st.caption("Per maand van eerste bestelling: welk deel binnen 90 dagen opnieuw bestelde. "
+                   "Stijgt dit na je socials-push, dan trek je de goede klanten aan.")
+    if len(wk["pack_terug"]) == 2:
+        st.caption(f"Eerste order een pack: {wk['pack_terug'][True] * 100:.0f}% komt terug · "
+                   f"losse flessen: {wk['pack_terug'][False] * 100:.0f}%.")
+
 
 def pagina_retailers():
     st.title("Retailers")
@@ -666,17 +748,62 @@ def pagina_retailers():
     nieuw = ro[ro["eerste"] >= date.today() - timedelta(days=90)]
     k[3].metric("Nieuw (90 dagen)", len(nieuw))
 
+    gz = logica.retailer_gezondheid(FLESSEN, producten)
+    ro = ro.merge(gz[["klant", "rotatie_week", "trend", "verwacht", "dagen_tot_verwacht", "gem_order", "tip"]],
+                  on="klant", how="left")
+
+    st.subheader("📞 Deze week benaderen")
+    bel = ro[(ro["dagen_tot_verwacht"].notna() & (ro["dagen_tot_verwacht"] <= 7)) | ro["signaal"].str.startswith("👋")]
+    if bel.empty:
+        st.caption("Niemand die deze week een herbestelling nodig heeft.")
+    else:
+        for r in bel.sort_values("dagen_tot_verwacht", na_position="last").itertuples():
+            wanneer = ("nog geen 2e bestelling" if pd.isna(r.dagen_tot_verwacht) else
+                       f"{-r.dagen_tot_verwacht:.0f} dagen over tijd" if r.dagen_tot_verwacht < 0 else
+                       "vandaag" if r.dagen_tot_verwacht == 0 else "morgen" if r.dagen_tot_verwacht == 1 else
+                       f"over {r.dagen_tot_verwacht:.0f} dagen")
+            st.markdown(f"**{r.klant}** · {wanneer} · bestelt meestal ~{r.gem_order:.0f} flessen"
+                        + (f"  \n💡 {r.tip}" if r.tip else ""))
+
+    st.subheader("Alle verkooppunten")
     filter_ = st.segmented_control("Toon", ["Alle", "🔔 Herbestelling verwacht", "👋 Nog geen 2e bestelling", "🆕 Nieuw"],
                                    default="Alle")
     zicht = ro if filter_ in (None, "Alle") else ro[ro["signaal"] == filter_]
     smaakkolommen = {f"_{s}": NAAM[s] for s in producten["sku"] if f"_{s}" in zicht}
     zicht = zicht.rename(columns=smaakkolommen).sort_values(["signaal", "dagen_sinds"], ascending=[True, False])
-    st.dataframe(zicht[["klant", "kanaal", "signaal", "laatste", "dagen_sinds", "ritme_dagen", "bestellingen", "flessen",
-                        *smaakkolommen.values(), "omzet"]],
+    st.dataframe(zicht[["klant", "kanaal", "signaal", "trend", "rotatie_week", "laatste", "verwacht", "ritme_dagen",
+                        "bestellingen", "flessen", *smaakkolommen.values(), "omzet", "tip"]],
                  hide_index=True, use_container_width=True, column_config={
-                     "klant": "Klant", "kanaal": "Kanaal", "signaal": "Status", "laatste": "Laatste bestelling",
-                     "dagen_sinds": "Dagen geleden", "ritme_dagen": "Bestelt elke … dagen", "bestellingen": "Orders",
-                     "flessen": "Flessen", "omzet": st.column_config.NumberColumn("Omzet", format="€ %.0f")})
+                     "klant": "Klant", "kanaal": "Kanaal", "signaal": "Status", "trend": "Trend",
+                     "rotatie_week": st.column_config.NumberColumn("Verkoopt/week", format="%.1f",
+                                                                   help="Flessen per week die de winkel doorverkoopt "
+                                                                        "(order ÷ tijd tot de volgende order)"),
+                     "laatste": "Laatste bestelling", "verwacht": "Volgende verwacht",
+                     "ritme_dagen": "Bestelt elke … dagen", "bestellingen": "Orders",
+                     "flessen": "Flessen", "omzet": st.column_config.NumberColumn("Omzet", format="€ %.0f"),
+                     "tip": "Tip"})
+    st.caption("Trend: doorverkoop van de laatste 2 orders t.o.v. de orders daarvoor (vanaf 4 orders).")
+
+    st.subheader("🧪 Proefflessen → klant")
+    pc = logica.proefflessen_conversie(mutaties, REGELS, float(producten["kostprijs"].astype(float).mean()))
+    if pc.empty:
+        st.caption("Geef je proefflessen weg? Registreer ze bij Voorraad → 'Flessen eruit', met reden *proeffles* en de "
+                   "naam van de winkel. Dan zie je hier welke winkels klant werden.")
+    else:
+        nieuw_ = pc[pc["status"] != "🔁 bestaande klant"]
+        k = st.columns(4)
+        k[0].metric("Winkels met proefflessen", len(nieuw_))
+        k[1].metric("Klant geworden", f"{(nieuw_['status'] == '✅ klant geworden').mean() * 100:.0f}%" if len(nieuw_) else "—")
+        dagen = nieuw_["dagen_tot_order"].dropna()
+        k[2].metric("Dagen tot eerste order", f"{dagen.median():.0f}" if len(dagen) else "—")
+        k[3].metric("Kosten per nieuwe klant",
+                    euro(nieuw_["kosten"].sum() / max((nieuw_["status"] == "✅ klant geworden").sum(), 1)))
+        st.dataframe(pc.drop(columns=["klantnaam"]), hide_index=True, use_container_width=True, column_config={
+            "relatie": "Winkel", "sample_datum": "Proeffles gegeven", "proefflessen": "Flessen",
+            "kosten": st.column_config.NumberColumn("Kostprijs", format="€ %.2f"), "status": "Status",
+            "eerste_order": "Eerste order", "dagen_tot_order": "Na … dagen",
+            "omzet_sindsdien": st.column_config.NumberColumn("Omzet sindsdien", format="€ %.0f")})
+        st.caption("De cockpit koppelt op naam: 'Groenhart' matcht de Moneybird-klant 'Groenhart Delicatessen'.")
 
     st.subheader("Laatste bestellingen")
     b2b = REGELS[REGELS["kanaal"].isin(["retailer", "groothandel"])]
@@ -776,14 +903,20 @@ def pagina_kosten():
         bedrag = c[0].number_input("Bedrag excl. btw (€)", min_value=0.0, step=1.0, format="%.2f")
         btw = c[1].selectbox("Btw", [21, 9, 0], format_func=lambda x: f"{x}%")
         factuurnummer = c[2].text_input("Factuurnummer (optioneel)")
-        omschrijving = st.text_input("Omschrijving", placeholder="bijv. 500 flessen 250 ml, 1000 doppen")
+        c = st.columns([3, 2])
+        omschrijving = c[0].text_input("Omschrijving", placeholder="bijv. 500 flessen 250 ml, 1000 doppen")
+        prod_codes = list(batches.loc[~batches["is_beginvoorraad"].astype(bool), "code"])
+        voor_batch = c[1].selectbox("Voor batch (optioneel)", [""] + prod_codes,
+                                    help="Ingrediënten voor één batch? Kies hem, dan zie je de kostprijs per batch. "
+                                         "Leeg = algemeen (verdeeld over alle flessen).")
         if st.form_submit_button("Opslaan", type="primary"):
             if bedrag <= 0:
                 st.error("Vul een bedrag in.")
             else:
                 db.voeg_toe("kosten", {"datum": datum, "leverancier": leverancier.strip(), "categorie": categorie,
                                        "bedrag_excl": round(bedrag, 2), "btw_pct": btw,
-                                       "factuurnummer": factuurnummer.strip(), "omschrijving": omschrijving.strip()})
+                                       "factuurnummer": factuurnummer.strip(), "omschrijving": omschrijving.strip(),
+                                       "batch_code": voor_batch or None})
                 ververs()
                 st.success(f"Opgeslagen: {euro(bedrag)} bij {leverancier or 'onbekende leverancier'}.")
                 st.rerun()
@@ -828,7 +961,9 @@ def pagina_kosten():
     st.subheader("Alle kosten")
     st.caption("Pas cellen aan of vink 'Verwijderen' aan en klik op Opslaan.")
     tabel = KOSTEN.sort_values("datum", ascending=False)[
-        ["id", "datum", "leverancier", "categorie", "omschrijving", "factuurnummer", "bedrag_excl", "btw_pct"]].copy()
+        ["id", "datum", "leverancier", "categorie", "omschrijving", "factuurnummer", "bedrag_excl", "btw_pct",
+         "batch_code"]].copy()
+    tabel["batch_code"] = tabel["batch_code"].fillna("")
     tabel["verwijderen"] = False
     bewerkt = st.data_editor(tabel, hide_index=True, use_container_width=True, disabled=["id"], key="kosten_editor",
                              column_config={
@@ -838,6 +973,8 @@ def pagina_kosten():
                                  "omschrijving": "Omschrijving", "factuurnummer": "Factuurnr.",
                                  "bedrag_excl": st.column_config.NumberColumn("Excl. btw", format="€ %.2f", min_value=0),
                                  "btw_pct": st.column_config.NumberColumn("Btw %", format="%d%%"),
+                                 "batch_code": st.column_config.SelectboxColumn(
+                                     "Batch", options=[""] + list(batches.loc[~batches["is_beginvoorraad"].astype(bool), "code"])),
                                  "verwijderen": st.column_config.CheckboxColumn("Verwijderen")})
     if st.button("Opslaan", key="kosten_opslaan"):
         oud = tabel.set_index("id")
@@ -846,12 +983,157 @@ def pagina_kosten():
                 db.verwijder("kosten", rij["id"])
                 continue
             velden = {k: rij[k] for k in ["datum", "leverancier", "categorie", "omschrijving", "factuurnummer",
-                                          "bedrag_excl", "btw_pct"]}
+                                          "bedrag_excl", "btw_pct", "batch_code"]}
+            velden["batch_code"] = velden["batch_code"] or None
             if any(str(velden[k]) != str(oud.loc[rij["id"], k]) for k in velden):
                 db.wijzig("kosten", rij["id"], velden)
         ververs()
         st.rerun()
     st.download_button("⬇️ Download kosten (CSV)", KOSTEN.to_csv(index=False, sep=";").encode(), file_name="kosten.csv")
+
+    st.subheader("Kostprijs per batch")
+    kb = logica.kosten_per_batch(KOSTEN, batches)
+    if kb.empty:
+        st.caption("Verschijnt zodra je productiebatches logt (Productie & batchlog).")
+    else:
+        kb["smaak"] = kb["sku"].map(NAAM)
+        st.dataframe(kb[["code", "smaak", "productiedatum", "aantal", "direct", "direct_per_fles", "algemeen_per_fles",
+                         "kostprijs_per_fles", "flessen_per_liter"]], hide_index=True, use_container_width=True,
+                     column_config={
+                         "code": "Batch", "smaak": "Smaak", "productiedatum": "Geproduceerd", "aantal": "Flessen",
+                         "direct": st.column_config.NumberColumn("Kosten voor deze batch", format="€ %.2f"),
+                         "direct_per_fles": st.column_config.NumberColumn("Batch/fles", format="€ %.2f"),
+                         "algemeen_per_fles": st.column_config.NumberColumn("+ Algemeen/fles", format="€ %.2f",
+                                                                            help="Productkosten zonder batch (flessen, doppen, "
+                                                                                 "etiketten), verdeeld over alle geproduceerde flessen"),
+                         "kostprijs_per_fles": st.column_config.NumberColumn("Kostprijs/fles", format="€ %.2f"),
+                         "flessen_per_liter": st.column_config.NumberColumn("Flessen per liter", format="%.1f")})
+        st.caption("Koppel ingrediënten-facturen aan een batch (formulier hierboven) om de verschillen tussen batches te zien.")
+
+
+def pagina_planning():
+    st.title("Productieplanning")
+    st.caption("Op basis van de verkoopsnelheid (laatste 8 weken) en je voorraad: wanneer is elke smaak op, wanneer moet je "
+               "produceren, en hoeveel kun je maken zonder dat het over de THT gaat.")
+    with st.expander("⚙️ Uitgangspunten"):
+        c = st.columns(3)
+        buffer = c[0].number_input("Buffer (weken voorraad die er altijd moet zijn)", 0.0, 12.0,
+                                   float(INST.get("planning_buffer_weken", 2)), 0.5)
+        doorloop = c[1].number_input("Doorlooptijd productie (dagen, incl. stickeren)", 0, 60,
+                                     int(INST.get("planning_doorlooptijd_dagen", 7)))
+        dekking = c[2].number_input("Batch moet … weken verkoop dekken", 2, 52, int(INST.get("planning_dekking_weken", 12)))
+        mat_marge = st.number_input("Veiligheidsmarge verpakkingsmateriaal (weken voorraad bij levering)", 0.0, 12.0,
+                                    float(INST.get("materiaal_marge_weken", 3)), 0.5)
+        if st.button("Opslaan", key="planning_opslaan"):
+            for k_, v_ in [("planning_buffer_weken", buffer), ("planning_doorlooptijd_dagen", doorloop),
+                           ("planning_dekking_weken", dekking), ("materiaal_marge_weken", mat_marge)]:
+                db.upsert("instellingen", {"sleutel": k_, "waarde": v_})
+            ververs()
+            st.rerun()
+    pl = logica.productieplanning(VOORRAAD, SNELHEID, producten, batches, INST)
+    cols = st.columns(len(pl))
+    for col, r in zip(cols, pl.itertuples()):
+        with col:
+            st.markdown(f"**{r.smaak}** · {r.status}")
+            if r.per_week:
+                st.metric("Op voorraad", f"{r.voorraad:.0f} flessen")
+                st.markdown(f"Genoeg voor **~{r.weken_voorraad:.1f} weken** ({r.per_week:.0f}/week)  \nOp rond **{r.op_datum:%d-%m}**  \n"
+                            + ("Produceren: **zo snel mogelijk**  \n" if r.produceren_voor <= date.today()
+                               else f"Produceren vóór **{r.produceren_voor:%d-%m-%Y}**  \n")
+                            + f"Advies: batch van **~{r.advies_batch:.0f} flessen**")
+                if r.max_batch_tht is not None and r.max_batch_tht < r.per_week * float(INST.get("planning_dekking_weken", 12)):
+                    st.caption(f"Begrensd door THT: meer dan ~{r.max_batch_tht:.0f} verkoop je niet op tijd.")
+            else:
+                st.caption(r.status)
+    prog = logica.voorraad_prognose(VOORRAAD, SNELHEID, producten)
+    fig = px.line(prog, x="week", y="flessen", color="smaak", color_discrete_map=SKU_KLEUR,
+                  title="Verwachte voorraad als je niets produceert", labels={"week": "", "flessen": "Flessen"})
+    buffer_lijn = float(SNELHEID.mean() * float(INST.get("planning_buffer_weken", 2))) if len(SNELHEID) else 0
+    if buffer_lijn:
+        fig.add_hline(y=buffer_lijn, line_dash="dot", annotation_text="buffer", opacity=0.5)
+    fig.update_layout(height=360, legend_title_text="")
+    st.plotly_chart(fig, use_container_width=True)
+    gz = logica.retailer_gezondheid(FLESSEN, producten)
+    if not gz.empty:
+        komend = gz[gz["dagen_tot_verwacht"].notna() & (gz["dagen_tot_verwacht"] <= 28)]
+        if not komend.empty:
+            st.info(f"De komende 4 weken verwacht je {len(komend)} herbestellingen van winkels, samen ~"
+                    f"{komend['gem_order'].sum():.0f} flessen ({', '.join(komend['klant'])}).", icon="🏪")
+    st.caption("Zit er een grote order of event aan te komen? Dan gaat het sneller dan de prognose.")
+
+    st.subheader("📦 Verpakkingsmaterialen")
+    marge = float(INST.get("materiaal_marge_weken", 3))
+    st.caption(f"Bestel uiterlijk zo dat de levering binnen is terwijl je nog {marge:.0f} weken voorraad hebt "
+               "(veiligheidsmarge, aan te passen bij ⚙️ Uitgangspunten bovenaan). Elke productiebatch die je logt, gaat "
+               "automatisch van de voorraad af.")
+    ms = materiaal_status()
+    if not ms.empty:
+        st.dataframe(ms[["naam", "status", "bestel_voor", "voorraad", "weken", "per_week", "bestelpunt",
+                         "nodig_volgende_batch", "bestelgrootte"]], hide_index=True, use_container_width=True, column_config={
+            "naam": "Materiaal", "voorraad": st.column_config.NumberColumn("Op voorraad (nu)", format="%d"),
+            "per_week": st.column_config.NumberColumn("Verbruik/week", format="%.0f"),
+            "weken": st.column_config.NumberColumn("Genoeg voor (weken)", format="%.1f"),
+            "bestelpunt": st.column_config.NumberColumn("Bestellen bij", format="%d",
+                                                        help="Verbruik tijdens levertijd + veiligheidsmarge"),
+            "bestel_voor": st.column_config.DateColumn("Bestellen vóór", format="DD-MM-YYYY"),
+            "nodig_volgende_batch": st.column_config.NumberColumn("Nodig voor volgende batch", format="%d"),
+            "bestelgrootte": st.column_config.NumberColumn("Gebruikelijke bestelling", format="%d"),
+            "status": "Status"})
+        c = st.columns([3, 2, 1])
+        welk = c[0].selectbox("Levering ontvangen", MATERIALEN["naam"], key="mat_ontv")
+        n_ontv = c[1].number_input("Aantal", min_value=0, step=100, key="mat_n")
+        c[2].write("")
+        if c[2].button("Bijboeken", key="mat_bij") and n_ontv:
+            rij = MATERIALEN[MATERIALEN["naam"] == welk].iloc[0]
+            db.wijzig("materialen", int(rij["id"]), {"voorraad": float(rij["voorraad"] or 0) + n_ontv})
+            ververs()
+            st.rerun()
+
+    with st.expander("✏️ Materialen en telling" + (" (begin hier)" if MATERIALEN.empty else "")):
+        st.caption("Eén regel per materiaal. 'Smaak' leeg = voor alle smaken (flessen, doppen); kies een smaak voor "
+                   "smaakgebonden stickers. Na een nieuwe telling: pas 'Geteld' en 'Telling' aan.")
+        sku_van = {v: k for k, v in NAAM.items()}
+        bew = MATERIALEN.copy()
+        if bew.empty:
+            bew = pd.DataFrame([
+                {"naam": "Flessen", "sku": None, "per_fles": 1, "voorraad": 0, "geteld_op": date.today(), "levertijd_dagen": 12, "bestelgrootte": None},
+                {"naam": "Doppen", "sku": None, "per_fles": 1, "voorraad": 0, "geteld_op": date.today(), "levertijd_dagen": 12, "bestelgrootte": None},
+                *[{"naam": f"Sticker {n}", "sku": s_, "per_fles": 1, "voorraad": 0, "geteld_op": date.today(),
+                   "levertijd_dagen": 12, "bestelgrootte": None} for s_, n in NAAM.items()]])
+            bew["id"] = None
+        bew["smaak"] = bew["sku"].map(lambda x: NAAM.get(x, "") if isinstance(x, str) else "")
+        bew["geteld_op"] = pd.to_datetime(bew["geteld_op"]).dt.date
+        bew["verwijderen"] = False
+        tab = st.data_editor(bew[["id", "naam", "smaak", "per_fles", "voorraad", "geteld_op", "levertijd_dagen",
+                                  "bestelgrootte", "verwijderen"]], num_rows="dynamic", hide_index=True,
+                             use_container_width=True, key="mat_editor", disabled=["id"], column_config={
+                                 "id": None, "naam": st.column_config.TextColumn("Materiaal", required=True),
+                                 "smaak": st.column_config.SelectboxColumn("Smaak", options=["", *NAAM.values()]),
+                                 "per_fles": st.column_config.NumberColumn("Per fles", min_value=0.0, step=0.5, default=1),
+                                 "voorraad": st.column_config.NumberColumn("Telling", min_value=0, step=1, default=0),
+                                 "geteld_op": st.column_config.DateColumn("Geteld op", format="DD-MM-YYYY",
+                                                                          default=date.today()),
+                                 "levertijd_dagen": st.column_config.NumberColumn("Levertijd (dagen)", min_value=0, default=12),
+                                 "bestelgrootte": st.column_config.NumberColumn("Gebruikelijke bestelling", min_value=0),
+                                 "verwijderen": st.column_config.CheckboxColumn("Verwijderen")})
+        if st.button("Materialen opslaan"):
+            for r in tab.to_dict("records"):
+                if not str(r.get("naam") or "").strip():
+                    continue
+                velden = {"naam": str(r["naam"]).strip(), "sku": sku_van.get(r.get("smaak") or "") or None,
+                          "per_fles": float(r.get("per_fles") or 1), "voorraad": float(r.get("voorraad") or 0),
+                          "geteld_op": r.get("geteld_op") or date.today(),
+                          "levertijd_dagen": int(r.get("levertijd_dagen") or 12),
+                          "bestelgrootte": float(r["bestelgrootte"]) if pd.notna(r.get("bestelgrootte")) else None}
+                if pd.isna(r.get("id")) or r.get("id") is None:
+                    if not r.get("verwijderen"):
+                        db.voeg_toe("materialen", velden)
+                elif r.get("verwijderen"):
+                    db.verwijder("materialen", int(r["id"]))
+                else:
+                    db.wijzig("materialen", int(r["id"]), velden)
+            ververs()
+            st.rerun()
 
 
 def pagina_terugroepen():
@@ -984,6 +1266,24 @@ def pagina_instellingen():
         ververs()
         st.rerun()
 
+    st.subheader("Targets")
+    st.caption("Doelen per kanaal. De voortgang staat bovenaan het Overzicht.")
+    tg = pd.DataFrame(INST.get("targets") or [], columns=["kanaal", "maatstaf", "periode", "doel"])
+    tg_bew = st.data_editor(tg, hide_index=True, num_rows="dynamic", use_container_width=True, key="targets_editor",
+                            column_config={
+                                "kanaal": st.column_config.SelectboxColumn("Kanaal", options=["alle", *logica.KANALEN[:3]],
+                                                                           required=True, default="alle"),
+                                "maatstaf": st.column_config.SelectboxColumn("Wat", options=logica.MAATSTAVEN, required=True),
+                                "periode": st.column_config.SelectboxColumn("Per", options=logica.PERIODES, required=True,
+                                                                            default="maand"),
+                                "doel": st.column_config.NumberColumn("Doel", min_value=0, required=True)})
+    if st.button("Targets opslaan"):
+        nieuw = [{k: (float(r[k]) if k == "doel" else r[k]) for k in ["kanaal", "maatstaf", "periode", "doel"]}
+                 for r in tg_bew.to_dict("records") if r.get("maatstaf") and pd.notna(r.get("doel"))]
+        db.upsert("instellingen", {"sleutel": "targets", "waarde": nieuw})
+        ververs()
+        st.rerun()
+
     st.subheader("Kosten, drempels en facturen")
     c = st.columns(4)
     fee_pct = c[0].number_input("Shopify-fee (%)", value=float(INST.get("shopify_fee_pct", 1.9)), step=0.1)
@@ -1006,6 +1306,7 @@ def pagina_instellingen():
 
 pg = st.navigation([
     st.Page(pagina_overzicht, title="Overzicht", icon="🏠", default=True),
+    st.Page(pagina_planning, title="Planning", icon="📅", url_path="planning"),
     st.Page(pagina_productie, title="Productie & batchlog", icon="🧪", url_path="productie"),
     st.Page(pagina_voorraad, title="Voorraad", icon="📦", url_path="voorraad"),
     st.Page(pagina_sales, title="Sales", icon="📈", url_path="sales"),
