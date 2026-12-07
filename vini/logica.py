@@ -463,17 +463,6 @@ def productieplanning(voorraad: pd.Series, snelheid: pd.Series, producten: pd.Da
     return pd.DataFrame(rijen)
 
 
-def voorraad_prognose(voorraad: pd.Series, snelheid: pd.Series, producten: pd.DataFrame, weken: int = 16,
-                      vandaag: date | None = None) -> pd.DataFrame:
-    vandaag = vandaag or date.today()
-    rijen = []
-    for p in producten.itertuples():
-        v, s = float(voorraad.get(p.sku, 0)), float(snelheid.get(p.sku, 0))
-        for w in range(weken + 1):
-            rijen.append({"week": vandaag + timedelta(weeks=w), "smaak": p.naam, "flessen": max(v - s * w, 0)})
-    return pd.DataFrame(rijen)
-
-
 # ---------------------------------------------------------------------------
 # Kostprijs per batch
 # ---------------------------------------------------------------------------
