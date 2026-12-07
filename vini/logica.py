@@ -65,7 +65,7 @@ def verrijk(verkopen: pd.DataFrame, producten: pd.DataFrame, kanalen: pd.DataFra
         naam = str(rij["klant"]).strip().lower()
         if naam in kaart:
             return kaart[naam]
-        for k, v in kaart.items():  # "Rungis B.V." matcht "rungis"
+        for k, v in kaart.items():  # "Groothandel B.V." matcht "groothandel"
             if k and k in naam:
                 return v
         return "retailer"
@@ -101,6 +101,8 @@ def verdeel_batches(flessen: pd.DataFrame, batches: pd.DataFrame, mutaties: pd.D
     b["productiedatum"] = pd.to_datetime(b["productiedatum"]).dt.date
     b["resterend"] = b["aantal"].astype(float)
     b.loc[b["status"] != "vrijgegeven", "resterend"] = 0.0
+    # Productie van vóór de startdatum zit al in de beginvoorraad (telling)
+    b.loc[(~b["is_beginvoorraad"].astype(bool)) & (b["productiedatum"] < startdatum), "resterend"] = 0.0
     b["_tht"] = pd.to_datetime(b["tht"], errors="coerce")
     # Beginvoorraad eerst, dan oudste productie; bij gelijke datum de kortste THT eerst
     b = b.sort_values(["sku", "is_beginvoorraad", "productiedatum", "_tht", "id"],
@@ -214,9 +216,16 @@ def marges(regels: pd.DataFrame, producten: pd.DataFrame, inst: dict) -> pd.Data
         kosten = g["kostprijs"].sum()
         fees = 0.0
         if kanaal == "webshop":
-            orders = regels[regels["kanaal"] == "webshop"].groupby("order_id")["omzet_incl"].sum()
+            web = regels[regels["kanaal"] == "webshop"]
+            orders = web.groupby("order_id")["omzet_incl"].sum()
+            orders = orders[orders > 0]  # weggegeven orders hebben geen betaalkosten
             fees = float(orders.sum() * inst.get("shopify_fee_pct", 0) / 100 + len(orders) * inst.get("shopify_fee_vast", 0))
-            fees += len(orders) * float(inst.get("verzendkosten_webshop", 0))
+            # Pakketkosten min wat de klant aan verzending betaalde. Afhaalorders kosten niets.
+            verzend = web[web["omschrijving"] == "Verzending"]
+            if not verzend.empty:
+                fees += len(verzend) * float(inst.get("verzendkosten_webshop", 0)) - float(verzend["omzet_excl"].sum())
+            else:  # oude data zonder verzendregels: elke order is een pakket
+                fees += web["order_id"].nunique() * float(inst.get("verzendkosten_webshop", 0))
         marge = omzet - kosten - fees
         uit.append({
             "kanaal": kanaal, "flessen": flessen, "omzet": omzet, "kostprijs": kosten, "fees_verzending": fees,
@@ -224,3 +233,65 @@ def marges(regels: pd.DataFrame, producten: pd.DataFrame, inst: dict) -> pd.Data
             "prijs_per_fles": omzet / flessen if flessen else 0, "marge_per_fles": marge / flessen if flessen else 0,
         })
     return pd.DataFrame(uit)
+
+
+# ---------------------------------------------------------------------------
+# Kosten (inkoopfacturen)
+# ---------------------------------------------------------------------------
+
+# Kosten die direct in een fles gaan; de rest is overhead.
+CATEGORIEEN_PRODUCT = ["Ingrediënten", "Flessen", "Doppen & sluitzegels", "Etiketten & stickers", "Dozen & verpakking"]
+CATEGORIEEN_OVERIG = ["Verzending", "Marketing & sampling", "Software & abonnementen", "Overig"]
+CATEGORIEEN = CATEGORIEEN_PRODUCT + CATEGORIEEN_OVERIG
+
+
+def kostprijs_uit_inkoop(kosten: pd.DataFrame, batches: pd.DataFrame, flessen: pd.DataFrame,
+                         vanaf: date, tot: date) -> dict:
+    """Inkoop per fles in een periode: productkosten gedeeld door geproduceerde (of anders verkochte) flessen."""
+    k = kosten[(kosten["datum"] >= vanaf) & (kosten["datum"] <= tot)]
+    product = float(k.loc[k["categorie"].isin(CATEGORIEEN_PRODUCT), "bedrag_excl"].sum())
+    overig = float(k.loc[~k["categorie"].isin(CATEGORIEEN_PRODUCT), "bedrag_excl"].sum())
+    b = batches.copy()
+    b["productiedatum"] = pd.to_datetime(b["productiedatum"]).dt.date
+    geproduceerd = float(b[(~b["is_beginvoorraad"].astype(bool)) & (b["productiedatum"] >= vanaf)
+                           & (b["productiedatum"] <= tot)]["aantal"].sum())
+    verkocht = float(flessen[(flessen["datum"] >= vanaf) & (flessen["datum"] <= tot)
+                             & flessen["sku"].notna()]["aantal"].sum())
+    return {
+        "product": product, "overig": overig, "geproduceerd": geproduceerd, "verkocht": verkocht,
+        "per_geproduceerde_fles": product / geproduceerd if geproduceerd else None,
+        "per_verkochte_fles": product / verkocht if verkocht else None,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Batchnummers (Romeins: I, II, III, …)
+# ---------------------------------------------------------------------------
+
+_ROMEINS = [(10, "X"), (9, "IX"), (5, "V"), (4, "IV"), (1, "I")]
+
+
+def romeins(n: int) -> str:
+    uit = ""
+    for waarde, teken in _ROMEINS:
+        while n >= waarde:
+            uit, n = uit + teken, n - waarde
+    return uit
+
+
+def uit_romeins(tekst: str) -> int | None:
+    t = str(tekst).strip().upper()
+    for n in range(1, 40):
+        if romeins(n) == t:
+            return n
+    return None
+
+
+def batchcode(smaak: str, nummer: str) -> str:
+    """'III' + Umami -> 'Umami III'. Codes moeten uniek zijn over alle smaken heen."""
+    nummer = str(nummer).strip()
+    return f"{smaak} {nummer.upper()}" if uit_romeins(nummer) else nummer
+
+
+def hoogste_batchnummer(codes) -> int:
+    return max([uit_romeins(str(c).split()[-1]) or 0 for c in codes if str(c).strip()], default=0)
