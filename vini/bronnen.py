@@ -5,6 +5,7 @@ Alles komt terug als één regel per orderregel met vaste kolommen (KOLOMMEN).
 
 from __future__ import annotations
 
+import io
 import re
 from datetime import date
 
@@ -83,33 +84,58 @@ def shopify_api(shop: str, token: str, sinds: date) -> pd.DataFrame:
 
 def shopify_csv(bestand) -> pd.DataFrame:
     """Shopify admin -> Bestellingen -> Exporteren (CSV)."""
-    df = pd.read_csv(bestand, dtype=str).fillna("")
+    if hasattr(bestand, "read"):
+        inhoud = bestand.read()
+        inhoud = inhoud.decode("utf-8-sig") if isinstance(inhoud, bytes) else inhoud
+    else:
+        with open(bestand, encoding="utf-8-sig") as f:
+            inhoud = f.read()
+    eerste_regel = inhoud.split("\n", 1)[0]
+    scheiding = ";" if eerste_regel.count(";") > eerste_regel.count(",") else ","
+    df = pd.read_csv(io.StringIO(inhoud), dtype=str, sep=scheiding).fillna("")
+    df.columns = [c.strip() for c in df.columns]
     nodig = {"Name", "Created at", "Lineitem quantity", "Lineitem name", "Lineitem price"}
     if not nodig <= set(df.columns):
-        raise RuntimeError("Dit lijkt geen Shopify-orderexport (kolommen ontbreken).")
+        ontbreekt = ", ".join(sorted(nodig - set(df.columns)))
+        raise RuntimeError(f"Dit lijkt geen Shopify-orderexport (kolommen ontbreken: {ontbreekt}).")
     # Orderkolommen staan alleen op de eerste regel van elke order
-    for kol in ["Created at", "Financial Status", "Cancelled at", "Billing Name"]:
+    for kol in ["Created at", "Financial Status", "Cancelled at", "Billing Name", "Subtotal", "Taxes"]:
         if kol in df.columns:
             df[kol] = df[kol].replace("", pd.NA).groupby(df["Name"]).transform("first").fillna("")
     if "Cancelled at" in df.columns:
         df = df[df["Cancelled at"] == ""]
     if "Financial Status" in df.columns:
         df = df[~df["Financial Status"].isin(["voided", "refunded", "pending"])]
-    aantal = pd.to_numeric(df["Lineitem quantity"], errors="coerce").fillna(0)
-    prijs = pd.to_numeric(df["Lineitem price"], errors="coerce").fillna(0)
-    korting = pd.to_numeric(df.get("Lineitem discount", "0"), errors="coerce").fillna(0)
-    incl = aantal * prijs - korting
+    df = df.copy()
+
+    def getal(kol, standaard="0"):
+        reeks = df[kol] if kol in df.columns else pd.Series(standaard, index=df.index)
+        return pd.to_numeric(reeks.str.replace(",", ".", regex=False), errors="coerce").fillna(0)
+
+    aantal = getal("Lineitem quantity")
+    bruto = aantal * getal("Lineitem price") - getal("Lineitem discount")
+    # Kortingen op orderniveau (kortingscodes, weggegeven orders) zitten in 'Subtotal':
+    # verdeel dat naar rato over de orderregels. Verzendkorting telt zo niet mee.
+    if "Subtotal" in df.columns:
+        bruto_order = bruto.groupby(df["Name"]).transform("sum")
+        factor = (getal("Subtotal") / bruto_order.where(bruto_order != 0)).fillna(1).clip(0, 1)
+        incl = bruto * factor
+    else:
+        incl = bruto
+    # Webshopprijzen zijn incl. 9% btw (voeding). De kolom 'Taxes' staat in Shopify op 0, dus die negeren we.
+    excl = incl / (1 + BTW_VOEDING)
     regel_id = df["Name"] + "-" + df.groupby("Name").cumcount().add(1).astype(str)
+    klant = df["Billing Name"].replace("", "Webshopklant") if "Billing Name" in df.columns else "Webshopklant"
     return pd.DataFrame({
         "regel_id": regel_id,
         "datum": df["Created at"].str[:10],
         "bron": "webshop",
-        "klant": df.get("Billing Name", "Webshopklant").replace("", "Webshopklant"),
+        "klant": klant,
         "order_id": df["Name"],
         "omschrijving": df["Lineitem name"],
-        "sku_veld": df.get("Lineitem sku", ""),
+        "sku_veld": df["Lineitem sku"] if "Lineitem sku" in df.columns else "",
         "aantal": aantal,
-        "omzet_excl": incl / (1 + BTW_VOEDING),
+        "omzet_excl": excl,
         "omzet_incl": incl,
     })[["regel_id", *KOLOMMEN]].round({"omzet_excl": 2, "omzet_incl": 2})
 

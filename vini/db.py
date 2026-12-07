@@ -11,7 +11,7 @@ from pathlib import Path
 
 import requests
 
-TABELLEN = ["products", "batches", "voorraad_mutaties", "kanalen", "instellingen", "webshop_regels"]
+TABELLEN = ["products", "batches", "voorraad_mutaties", "kanalen", "instellingen", "webshop_regels", "afwerking"]
 SLEUTELS = {
     "products": "sku",
     "batches": "id",
@@ -19,6 +19,7 @@ SLEUTELS = {
     "kanalen": "contact_naam",
     "instellingen": "sleutel",
     "webshop_regels": "regel_id",
+    "afwerking": "id",
 }
 
 
@@ -146,24 +147,25 @@ class LokaleDB:
 
 
 def startdata() -> dict:
-    """Zelfde begintoestand als de Supabase-migratie."""
+    """Lege begintoestand voor de lokale opslag (echte waarden staan in Supabase)."""
     return {
         "products": [
-            {"sku": "VIN-S-001", "naam": "Spicy", "kostprijs": 3.0, "zoekwoorden": ["spicy", "jalapeno", "jalapeño"], "kleur": "#C4161C", "actief": True},
-            {"sku": "VIN-U-001", "naam": "Umami", "kostprijs": 3.0, "zoekwoorden": ["umami", "shiitake"], "kleur": "#6B3A08", "actief": True},
-            {"sku": "VIN-F-001", "naam": "Flower", "kostprijs": 3.0, "zoekwoorden": ["flower", "floral", "vlier", "elderflower"], "kleur": "#5B0A63", "actief": True},
+            {"sku": "VIN-S-001", "naam": "Spicy", "kostprijs": 0.0, "zoekwoorden": ["spicy", "jalapeno", "jalapeño"], "kleur": "#C4161C", "actief": True},
+            {"sku": "VIN-U-001", "naam": "Umami", "kostprijs": 0.0, "zoekwoorden": ["umami", "shiitake"], "kleur": "#6B3A08", "actief": True},
+            {"sku": "VIN-F-001", "naam": "Flower", "kostprijs": 0.0, "zoekwoorden": ["flower", "floral", "vlier", "elderflower"], "kleur": "#5B0A63", "actief": True},
         ],
         "batches": [
-            {"id": i + 1, "code": c, "sku": s, "productiedatum": "2026-12-07", "tht": None, "aantal": n,
+            {"id": i + 1, "code": c, "sku": s, "productiedatum": date.today().isoformat(), "tht": None, "aantal": n,
              "status": "vrijgegeven", "is_beginvoorraad": True, "notitie": "Beginvoorraad bij start cockpit"}
             for i, (c, s, n) in enumerate([
-                ("START-SPICY", "VIN-S-001", 22), ("START-UMAMI", "VIN-U-001", 75), ("START-FLOWER", "VIN-F-001", 75),
+                ("START-SPICY", "VIN-S-001", 0), ("START-UMAMI", "VIN-U-001", 0), ("START-FLOWER", "VIN-F-001", 0),
             ])
         ],
         "voorraad_mutaties": [],
-        "kanalen": [{"contact_naam": "Rungis", "kanaal": "groothandel"}],
+        "afwerking": [],
+        "kanalen": [],
         "instellingen": [
-            {"sleutel": "startdatum_voorraad", "waarde": "2026-12-07"},
+            {"sleutel": "startdatum_voorraad", "waarde": date.today().isoformat()},
             {"sleutel": "shopify_fee_pct", "waarde": 1.9},
             {"sleutel": "shopify_fee_vast", "waarde": 0.25},
             {"sleutel": "verzendkosten_webshop", "waarde": 0},
