@@ -56,7 +56,7 @@ else:
 
 @st.cache_data(ttl=60, show_spinner=False)
 def tabellen(_db_naam: str, versie: int) -> dict[str, pd.DataFrame]:
-    return {t: pd.DataFrame(db.lees(t)) for t in ["products", "batches", "voorraad_mutaties", "kanalen", "instellingen"]}
+    return {t: pd.DataFrame(db.lees(t)) for t in ["products", "batches", "voorraad_mutaties", "kanalen", "instellingen", "afwerking"]}
 
 
 def ververs():
@@ -76,6 +76,41 @@ mutaties = T["voorraad_mutaties"]
 if mutaties.empty:
     mutaties = pd.DataFrame(columns=["id", "datum", "sku", "batch_code", "aantal", "reden", "notitie"])
 kanalen = T["kanalen"] if not T["kanalen"].empty else pd.DataFrame(columns=["contact_naam", "kanaal"])
+AFWERKING = T["afwerking"] if not T["afwerking"].empty else pd.DataFrame(
+    columns=["id", "datum", "sku", "batch_code", "aantal", "redenen", "notitie", "afgerond", "afgerond_op"])
+OPEN_AFWERKING = AFWERKING[~AFWERKING["afgerond"].astype(bool) & (AFWERKING["aantal"] > 0)] if not AFWERKING.empty else AFWERKING
+REDENEN = ["Sticker voorkant", "Etiket achterkant", "Dop", "Sluitzegel", "THT-stempel", "Batchcode", "Verpakking", "Anders"]
+
+
+def onaf_per_sku() -> pd.Series:
+    return OPEN_AFWERKING.groupby("sku")["aantal"].sum() if not OPEN_AFWERKING.empty else pd.Series(dtype=float)
+
+
+def afspraak_voor(klant: str) -> float | None:
+    """Afgesproken prijs per fles (excl. btw) voor een klant; een deel van de naam is genoeg."""
+    naam = str(klant).lower()
+    for deel, prijs in (INST.get("prijsafspraken") or {}).items():
+        if deel and deel.lower() in naam:
+            return float(prijs)
+    return None
+
+
+def prijs_per_factuur() -> pd.DataFrame:
+    """Gemiddelde prijs per fles per B2B-factuur, naast de afgesproken prijs."""
+    b2b = FLESSEN[FLESSEN["kanaal"].isin(["retailer", "groothandel"])]
+    if b2b.empty:
+        return pd.DataFrame(columns=["order_id", "klant", "datum", "flessen", "prijs", "afspraak", "verschil"])
+    pf = b2b.groupby(["order_id", "klant"], as_index=False).agg(
+        datum=("datum", "min"), flessen=("aantal", "sum"), omzet=("omzet_excl", "sum"))
+    pf["prijs"] = pf["omzet"] / pf["flessen"].where(pf["flessen"] != 0)
+    pf["afspraak"] = pf["klant"].map(afspraak_voor)
+    pf["verschil"] = pf["prijs"] - pf["afspraak"]
+    return pf
+
+
+def redenen_per_sku(sku: str) -> str:
+    r = OPEN_AFWERKING[OPEN_AFWERKING["sku"] == sku]["redenen"]
+    return ", ".join(dict.fromkeys(x.lower() for lijst in r for x in (lijst or [])))
 INST = dict(zip(T["instellingen"]["sleutel"], T["instellingen"]["waarde"]))
 STARTDATUM = date.fromisoformat(str(INST.get("startdatum_voorraad", date.today().isoformat())))
 PH_MAX = float(INST.get("ph_max", 4.0))
@@ -181,7 +216,10 @@ def pagina_overzicht():
     k[0].metric("Omzet deze maand (excl. btw)", euro(deze["omzet_excl"].sum()),
                 f"{euro(deze['omzet_excl'].sum() - vorige_tot_nu['omzet_excl'].sum())} t.o.v. vorige maand")
     k[1].metric("Flessen deze maand", int(deze.loc[deze["sku"].notna(), "aantal"].sum()))
-    k[2].metric("Flessen op voorraad", int(VOORRAAD.sum()))
+    onaf_tot = int(onaf_per_sku().sum())
+    k[2].metric("Flessen op voorraad", int(VOORRAAD.sum()),
+                f"{int(VOORRAAD.sum()) - onaf_tot} klaar · {onaf_tot} bijna klaar" if onaf_tot else None,
+                delta_color="off")
     actief = FLESSEN[(FLESSEN["kanaal"].isin(["retailer", "groothandel"])) & (FLESSEN["datum"] >= vandaag - timedelta(days=90))]
     k[3].metric("Actieve verkooppunten (90 d)", actief["klant"].nunique())
 
@@ -195,6 +233,10 @@ def pagina_overzicht():
             st.markdown(f"<div style='border-left:6px solid {p.kleur};padding-left:10px'>"
                         f"<b>{p.naam}</b><br><span style='font-size:2rem;font-weight:700'>{op:.0f}</span> flessen"
                         "</div>", unsafe_allow_html=True)
+            onaf = float(onaf_per_sku().get(p.sku, 0))
+            if onaf:
+                st.markdown(f"✅ **{max(op - onaf, 0):.0f}** klaar · 🛠️ **{onaf:.0f}** bijna klaar  \n"
+                            f"<span style='opacity:.7'>mist: {redenen_per_sku(p.sku)}</span>", unsafe_allow_html=True)
             if weken is None:
                 st.caption("Nog geen verkopen in de laatste 8 weken")
             elif weken < 3:
@@ -218,6 +260,11 @@ def pagina_overzicht():
     for sku, n in tekort.items():
         meldingen.append(f"🚨 Je komt **{n:.0f} flessen {NAAM[sku]}** tekort voor je orders. "
                          "Produceer bij, of voer een batch in die nog ontbreekt (Productie).")
+    pf = prijs_per_factuur()
+    for r in pf[pf["verschil"].abs() > 0.05].itertuples():
+        soort = "concept" if str(r.order_id).startswith("concept-") else f"factuur {r.order_id}"
+        meldingen.append(f"💶 {soort.capitalize()} aan **{r.klant}**: € {r.prijs:.2f} per fles, "
+                         f"afgesproken is € {r.afspraak:.2f}. Klopt dat?")
     ro = logica.retailer_overzicht(FLESSEN)
     if not ro.empty:
         for r in ro[ro["signaal"].str.startswith("🔔")].itertuples():
@@ -263,6 +310,10 @@ def pagina_productie():
         label = c[3].checkbox("Label correct")
         allergenen = c[4].checkbox("Allergenen vermeld")
         maatregel = st.text_input("Corrigerende maatregel (indien nodig)")
+        mist = st.multiselect("Nog niet helemaal klaar? Wat mist er nog", REDENEN,
+                              help="De flessen komen dan als 'bijna klaar' in de voorraad. Ontbreekt de dop, "
+                                   "dan hoeft afdichting nog niet afgevinkt; ontbreekt een etiket, dan label en "
+                                   "allergenen nog niet.")
         opslaan = st.form_submit_button("Batch opslaan", type="primary")
 
     if opslaan:
@@ -279,7 +330,9 @@ def pagina_productie():
             for f in fouten:
                 st.error(f)
         else:
-            checks_ok = all([gereinigd, geinspecteerd, afdichting, label, allergenen])
+            etiket_mist = bool({"Sticker voorkant", "Etiket achterkant"} & set(mist))
+            checks_ok = all([gereinigd, geinspecteerd, afdichting or "Dop" in mist,
+                             label or etiket_mist, allergenen or etiket_mist])
             status = "vrijgegeven" if ph <= PH_MAX and checks_ok else "quarantaine"
             db.voeg_toe("batches", {
                 "code": code.strip(), "sku": sku, "productiedatum": productiedatum, "tht": tht,
@@ -289,13 +342,17 @@ def pagina_productie():
                 "corrigerende_maatregel": maatregel or None, "uitvoerder": uitvoerder or None,
                 "status": status, "is_beginvoorraad": False,
             })
+            if mist:
+                db.voeg_toe("afwerking", {"datum": date.today(), "sku": sku, "batch_code": code.strip(),
+                                          "aantal": int(aantal), "redenen": mist, "afgerond": False})
             ververs()
             if status == "quarantaine":
                 reden = f"pH {ph} > {PH_MAX}" if ph > PH_MAX else "niet alle controles afgevinkt"
                 st.session_state["flash"] = ("warning", f"Batch {code} opgeslagen in **quarantaine** ({reden}). "
                                                         "Telt niet mee als voorraad tot je hem vrijgeeft.")
             else:
-                st.session_state["flash"] = ("success", f"Batch {code} opgeslagen: {aantal} flessen {NAAM[sku]} erbij.")
+                st.session_state["flash"] = ("success", f"Batch {code} opgeslagen: {aantal} flessen {NAAM[sku]} erbij"
+                                                        + (f" (bijna klaar, mist: {', '.join(mist).lower()})." if mist else "."))
             st.rerun()
 
     if "flash" in st.session_state:
@@ -410,6 +467,46 @@ def pagina_voorraad():
     if (TOEWIJZING["batch"] == "ONBEKEND").any():
         st.warning("Er zijn verkopen waarvoor geen voorraad was. Voer de ontbrekende batch in onder Productie, "
                    "of corrigeer de voorraad hieronder.")
+
+    st.subheader("🛠️ Bijna klaar")
+    st.caption("Flessen die gevuld zijn maar nog niet verkoopklaar (sticker, dop, …). Ze tellen mee in de voorraad, "
+               "maar staan apart als 'bijna klaar'. Klaar? Vul in hoeveel en klik op Afgewerkt.")
+    if OPEN_AFWERKING.empty:
+        st.success("Alles is verkoopklaar.", icon="✅")
+    else:
+        for r in OPEN_AFWERKING.sort_values("datum").itertuples():
+            c = st.columns([3, 4, 2, 2])
+            c[0].markdown(f"**{int(r.aantal)}× {NAAM.get(r.sku, r.sku)}**"
+                          + (f"  \n<span style='opacity:.7'>batch {r.batch_code}</span>" if r.batch_code else ""),
+                          unsafe_allow_html=True)
+            c[1].markdown("mist: " + ", ".join(x.lower() for x in (r.redenen or [])) +
+                          (f"  \n<span style='opacity:.7'>{r.notitie}</span>" if r.notitie else ""), unsafe_allow_html=True)
+            n = c[2].number_input("Aantal afgewerkt", 1, int(r.aantal), int(r.aantal), key=f"af_n_{r.id}",
+                                  label_visibility="collapsed")
+            if c[3].button("Afgewerkt ✓", key=f"af_{r.id}"):
+                rest = int(r.aantal) - int(n)
+                db.wijzig("afwerking", int(r.id), {"aantal": rest} if rest > 0 else
+                          {"aantal": 0, "afgerond": True, "afgerond_op": date.today()})
+                ververs()
+                st.rerun()
+
+    with st.form("afwerking_nieuw", clear_on_submit=True):
+        st.markdown("**Flessen als 'bijna klaar' markeren**")
+        c = st.columns([2, 1, 2, 4])
+        sku = c[0].selectbox("Smaak", producten["sku"], format_func=NAAM.get, key="af_sku")
+        aantal = c[1].number_input("Aantal", min_value=1, step=1, value=1, key="af_aantal")
+        batch = c[2].selectbox("Batch (optioneel)", [""] + list(batches.loc[batches["sku"] == sku, "code"]), key="af_batch")
+        redenen = c[3].multiselect("Wat mist er nog?", REDENEN, default=["Sticker voorkant"])
+        notitie = st.text_input("Notitie (optioneel)", key="af_notitie", placeholder="bijv. doppen besteld, komen vrijdag")
+        if st.form_submit_button("Opslaan", type="primary"):
+            if not redenen:
+                st.error("Kies minstens één reden.")
+            else:
+                db.voeg_toe("afwerking", {"datum": date.today(), "sku": sku, "batch_code": batch or None,
+                                          "aantal": int(aantal), "redenen": redenen, "notitie": notitie or None,
+                                          "afgerond": False})
+                ververs()
+                st.rerun()
 
     st.subheader("Flessen eruit (of erbij) zonder factuur")
     st.caption("Proefflessen voor winkels, breuk, eigen gebruik, verkoop op een markt, of een telcorrectie.")
@@ -560,6 +657,27 @@ def pagina_marges():
         "prijs_per_fles": st.column_config.NumberColumn("Prijs/fles", format="€ %.2f"),
         "marge_per_fles": st.column_config.NumberColumn("Marge/fles", format="€ %.2f")})
 
+    st.subheader("Per klant")
+    kost = dict(zip(producten["sku"], producten["kostprijs"].astype(float)))
+    pk = FLESSEN[(FLESSEN["datum"] >= vanaf) & FLESSEN["kanaal"].isin(["retailer", "groothandel"])].copy()
+    if not pk.empty:
+        pk["kost"] = pk["sku"].map(kost) * pk["aantal"]
+        pk = pk.groupby(["klant", "kanaal"], as_index=False).agg(
+            flessen=("aantal", "sum"), omzet=("omzet_excl", "sum"), kost=("kost", "sum"))
+        pk["prijs_per_fles"] = pk["omzet"] / pk["flessen"]
+        pk["afspraak"] = pk["klant"].map(afspraak_voor)
+        pk["marge_per_fles"] = (pk["omzet"] - pk["kost"]) / pk["flessen"]
+        pk["marge"] = pk["omzet"] - pk["kost"]
+        st.dataframe(pk.drop(columns="kost").sort_values("marge", ascending=False), hide_index=True,
+                     use_container_width=True, column_config={
+                         "klant": "Klant", "kanaal": "Kanaal", "flessen": st.column_config.NumberColumn("Flessen", format="%d"),
+                         "omzet": st.column_config.NumberColumn("Omzet", format="€ %.0f"),
+                         "prijs_per_fles": st.column_config.NumberColumn("Gefactureerd/fles", format="€ %.2f"),
+                         "afspraak": st.column_config.NumberColumn("Afgesproken/fles", format="€ %.2f"),
+                         "marge_per_fles": st.column_config.NumberColumn("Marge/fles", format="€ %.2f"),
+                         "marge": st.column_config.NumberColumn("Marge", format="€ %.0f")})
+        st.caption("Gefactureerd = gemiddelde over alle facturen in de periode. Prijsafspraken pas je aan bij Instellingen.")
+
     st.subheader("Wat als de kostprijs daalt?")
     nieuw = st.slider("Kostprijs per fles", 1.5, 4.0, float(producten["kostprijs"].mean()), 0.05, format="€ %.2f")
     sim = m.copy()
@@ -654,7 +772,7 @@ def pagina_instellingen():
 
     st.subheader("Kanalen")
     st.caption("Moneybird-klanten zijn standaard 'retailer'. Zet hier groothandels en overige klanten. "
-               "Een deel van de naam is genoeg ('Rungis' matcht 'Rungis B.V.').")
+               "Een deel van de naam is genoeg ('Groothandel' matcht 'Groothandel B.V.').")
     k = st.data_editor(kanalen, hide_index=True, num_rows="dynamic", use_container_width=True, column_config={
         "contact_naam": "Klantnaam (of deel ervan)",
         "kanaal": st.column_config.SelectboxColumn("Kanaal", options=["retailer", "groothandel", "overig"], required=True)})
@@ -666,6 +784,22 @@ def pagina_instellingen():
         for r in k.itertuples():
             if r.contact_naam:
                 db.upsert("kanalen", {"contact_naam": r.contact_naam, "kanaal": r.kanaal or "retailer"})
+        ververs()
+        st.rerun()
+
+    st.subheader("Prijsafspraken")
+    st.caption("Afgesproken prijs per fles (excl. btw) per klant. Een deel van de naam is genoeg. "
+               "Wijkt een factuur meer dan 5 cent af, dan meldt het Overzicht dat.")
+    pa = pd.DataFrame([{"klant": k, "prijs": float(v)} for k, v in (INST.get("prijsafspraken") or {}).items()],
+                      columns=["klant", "prijs"])
+    pa_bew = st.data_editor(pa, hide_index=True, num_rows="dynamic", use_container_width=True, key="prijs_editor",
+                            column_config={"klant": "Klant (of deel van de naam)",
+                                           "prijs": st.column_config.NumberColumn("Prijs/fles excl. btw", format="€ %.2f",
+                                                                                  min_value=0.0, step=0.05)})
+    if st.button("Prijsafspraken opslaan"):
+        nieuw = {str(r["klant"]).strip().lower(): float(r["prijs"]) for r in pa_bew.to_dict("records")
+                 if str(r.get("klant") or "").strip() and pd.notna(r.get("prijs"))}
+        db.upsert("instellingen", {"sleutel": "prijsafspraken", "waarde": nieuw})
         ververs()
         st.rerun()
 
