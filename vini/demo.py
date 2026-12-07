@@ -20,6 +20,8 @@ START = date(2026, 6, 1)
 
 def demo_startdata() -> dict:
     d = startdata()
+    for p in d["products"]:
+        p["kostprijs"] = 2.5
     d["instellingen"] = [i for i in d["instellingen"] if i["sleutel"] != "startdatum_voorraad"] + [
         {"sleutel": "startdatum_voorraad", "waarde": START.isoformat()}
     ]
@@ -51,7 +53,15 @@ def demo_startdata() -> dict:
         {"id": 2, "datum": "2026-10-18", "sku": "VIN-F-001", "batch_code": None, "aantal": -2,
          "reden": "breuk", "notitie": None},
     ]
-    d["kanalen"].append({"contact_naam": "Demo Groothandel Rungis", "kanaal": "groothandel"})
+    d["kanalen"].append({"contact_naam": "Demo Groothandel", "kanaal": "groothandel"})
+    d["materialen"] = [
+        {"id": 1, "naam": "Flessen 250 ml", "sku": None, "per_fles": 1, "voorraad": 600, "geteld_op": "2026-10-01",
+         "levertijd_dagen": 12, "bestelgrootte": 1000},
+        {"id": 2, "naam": "Doppen", "sku": None, "per_fles": 1, "voorraad": 450, "geteld_op": "2026-10-01",
+         "levertijd_dagen": 12, "bestelgrootte": 1000},
+        {"id": 3, "naam": "Sticker Spicy", "sku": "VIN-S-001", "per_fles": 1, "voorraad": 150, "geteld_op": "2026-10-01",
+         "levertijd_dagen": 12, "bestelgrootte": 500},
+    ]
     return d
 
 
@@ -64,14 +74,15 @@ def demo_verkopen(vandaag: date | None = None) -> pd.DataFrame:
     while dag <= vandaag:
         for _ in range(rnd.choice([0, 1, 1, 2, 3])):
             nr += 1
+            kid = f"k-demo{min(rnd.randint(1, 90), rnd.randint(1, 90))}"
             for sku in rnd.sample(list(SMAKEN), rnd.choice([1, 1, 2, 3])):
                 n = rnd.choice([1, 1, 2])
                 rijen.append([dag, "webshop", "Webshopklant", f"#{nr}", f"Vini {SMAKEN[sku]} 250ml", sku,
-                              n, n * 8.95 / 1.09, n * 8.95])
+                              n, n * 8.95 / 1.09, n * 8.95, kid])
         dag += timedelta(days=rnd.choice([1, 2, 3]))
     # retailers: om de zoveel weken een factuur
     fact = 1
-    for winkel, ritme in WINKELS + [("Demo Groothandel Rungis", 45)]:
+    for winkel, ritme in WINKELS + [("Demo Groothandel", 45)]:
         dag = date(2026, 3, 1) + timedelta(days=rnd.randint(0, 60))
         prijs = 4.10 if "Groothandel" in winkel else 5.25
         einde = vandaag - timedelta(days=110 if winkel.endswith("Delft") else 0)  # Delft: tijd voor herbestelling
@@ -80,7 +91,7 @@ def demo_verkopen(vandaag: date | None = None) -> pd.DataFrame:
             for sku in SMAKEN:
                 n = rnd.choice([6, 6, 12]) * (4 if "Groothandel" in winkel else 1)
                 rijen.append([dag, "factuur", winkel, f"2026-{fact:04d}", f"Vini {SMAKEN[sku]} 250ml", "",
-                              n, n * prijs, n * prijs * 1.09])
-            rijen.append([dag, "factuur", winkel, f"2026-{fact:04d}", "Verzendkosten", "", 1, 9.5, 9.5 * 1.21])
+                              n, n * prijs, n * prijs * 1.09, winkel])
+            rijen.append([dag, "factuur", winkel, f"2026-{fact:04d}", "Verzendkosten", "", 1, 9.5, 9.5 * 1.21, winkel])
             dag += timedelta(days=int(ritme * rnd.uniform(0.8, 1.3)))
     return pd.DataFrame(rijen, columns=KOLOMMEN)

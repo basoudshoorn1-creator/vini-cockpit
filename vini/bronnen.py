@@ -5,6 +5,7 @@ Alles komt terug als één regel per orderregel met vaste kolommen (KOLOMMEN).
 
 from __future__ import annotations
 
+import hashlib
 import io
 import re
 from datetime import date
@@ -17,8 +18,15 @@ SHOPIFY_API_VERSIE = "2025-01"
 
 KOLOMMEN = [
     "datum", "bron", "klant", "order_id", "omschrijving", "sku_veld",
-    "aantal", "omzet_excl", "omzet_incl",
+    "aantal", "omzet_excl", "omzet_incl", "klant_id",
 ]
+
+
+def klantcode(email: str) -> str:
+    """Versleutelde, niet terug te rekenen klantcode uit een e-mailadres. Zo zien we terugkerende
+    klanten zonder naam of e-mail op te slaan."""
+    email = str(email or "").strip().lower()
+    return "k-" + hashlib.sha256(f"vini-cockpit:{email}".encode()).hexdigest()[:12] if "@" in email else ""
 
 
 def _leeg() -> pd.DataFrame:
@@ -61,17 +69,14 @@ def shopify_api(shop: str, token: str, sinds: date) -> pd.DataFrame:
         for o in r.json().get("orders", []):
             if o.get("cancelled_at") or o.get("financial_status") in ("voided", "refunded", "pending"):
                 continue
-            klant = o.get("customer") or {}
-            naam = " ".join(x for x in [klant.get("first_name"), klant.get("last_name")] if x) or (
-                (o.get("billing_address") or {}).get("name") or "Webshopklant"
-            )
+            kid = klantcode(o.get("email") or (o.get("customer") or {}).get("email"))
             for li in o.get("line_items", []):
                 bruto = float(li["price"]) * li["quantity"]
                 korting = sum(float(d["amount"]) for d in li.get("discount_allocations", []))
                 btw = sum(float(t["price"]) for t in li.get("tax_lines", []))
                 incl = bruto - korting if o.get("taxes_included", True) else bruto - korting + btw
                 rijen.append({
-                    "datum": o["created_at"][:10], "bron": "webshop", "klant": naam,
+                    "datum": o["created_at"][:10], "bron": "webshop", "klant": "Webshopklant", "klant_id": kid,
                     "order_id": o["name"], "omschrijving": li.get("title", ""),
                     "sku_veld": li.get("sku") or "", "aantal": li["quantity"],
                     "omzet_excl": incl - btw, "omzet_incl": incl,
@@ -99,7 +104,8 @@ def shopify_csv(bestand) -> pd.DataFrame:
         ontbreekt = ", ".join(sorted(nodig - set(df.columns)))
         raise RuntimeError(f"Dit lijkt geen Shopify-orderexport (kolommen ontbreken: {ontbreekt}).")
     # Orderkolommen staan alleen op de eerste regel van elke order
-    for kol in ["Created at", "Financial Status", "Cancelled at", "Billing Name", "Subtotal", "Taxes"]:
+    for kol in ["Created at", "Financial Status", "Cancelled at", "Email", "Subtotal", "Taxes", "Total",
+                "Discount Code", "Shipping Method"]:
         if kol in df.columns:
             df[kol] = df[kol].replace("", pd.NA).groupby(df["Name"]).transform("first").fillna("")
     if "Cancelled at" in df.columns:
@@ -125,19 +131,47 @@ def shopify_csv(bestand) -> pd.DataFrame:
     # Webshopprijzen zijn incl. 9% btw (voeding). De kolom 'Taxes' staat in Shopify op 0, dus die negeren we.
     excl = incl / (1 + BTW_VOEDING)
     regel_id = df["Name"] + "-" + df.groupby("Name").cumcount().add(1).astype(str)
-    klant = df["Billing Name"].replace("", "Webshopklant") if "Billing Name" in df.columns else "Webshopklant"
-    return pd.DataFrame({
+    # Geen namen opslaan: alleen een versleutelde klantcode (voor terugkerende klanten)
+    klant_id = df["Email"].map(klantcode) if "Email" in df.columns else ""
+    regels = pd.DataFrame({
         "regel_id": regel_id,
         "datum": df["Created at"].str[:10],
         "bron": "webshop",
-        "klant": klant,
+        "klant": "Webshopklant",
+        "klant_id": klant_id,
         "order_id": df["Name"],
         "omschrijving": df["Lineitem name"],
         "sku_veld": df["Lineitem sku"] if "Lineitem sku" in df.columns else "",
         "aantal": aantal,
         "omzet_excl": excl,
         "omzet_incl": incl,
-    })[["regel_id", *KOLOMMEN]].round({"omzet_excl": 2, "omzet_incl": 2})
+    })
+
+    # Eén extra regel per order voor de verzending: wat de klant betaalde (Total − Subtotal − Taxes),
+    # of 'Afhalen' bij een afhaalcode / afhaalmethode. Daarmee rekent Marges de pakketkosten.
+    if {"Total", "Subtotal"} <= set(df.columns):
+        eerste = df.drop_duplicates("Name").copy()
+        tot = pd.to_numeric(eerste["Total"].str.replace(",", "."), errors="coerce").fillna(0)
+        sub_ = pd.to_numeric(eerste["Subtotal"].str.replace(",", "."), errors="coerce").fillna(0)
+        tax = pd.to_numeric(eerste.get("Taxes", pd.Series("0", index=eerste.index)).str.replace(",", "."),
+                            errors="coerce").fillna(0)
+        betaald = (tot - sub_ - tax).clip(lower=0)
+        tekst = (eerste.get("Discount Code", "") + " " + eerste.get("Shipping Method", "")).str.lower()
+        afhalen = tekst.str.contains("pick|afhal|ophal", regex=True)
+        regels = pd.concat([regels, pd.DataFrame({
+            "regel_id": eerste["Name"] + "-verzending",
+            "datum": eerste["Created at"].str[:10],
+            "bron": "webshop",
+            "klant": "Webshopklant",
+            "klant_id": "",
+            "order_id": eerste["Name"],
+            "omschrijving": afhalen.map({True: "Afhalen", False: "Verzending"}),
+            "sku_veld": "",
+            "aantal": 1,
+            "omzet_excl": betaald / (1 + BTW_VOEDING),
+            "omzet_incl": betaald,
+        })], ignore_index=True)
+    return regels[["regel_id", *KOLOMMEN]].round({"omzet_excl": 2, "omzet_incl": 2})
 
 
 # ---------------------------------------------------------------------------
@@ -196,6 +230,7 @@ def moneybird_api(token: str, administratie_id: str = "", concepten: bool = True
                     "order_id": f"concept-{f.get('id')}" if concept else f.get("invoice_id"),
                     "omschrijving": d.get("description") or "", "sku_veld": "",
                     "aantal": aantal, "omzet_excl": excl, "omzet_incl": excl * (1 + BTW_VOEDING),
+                    "klant_id": klant,
                 })
         if len(facturen) < 100:
             break

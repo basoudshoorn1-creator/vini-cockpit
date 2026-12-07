@@ -11,7 +11,7 @@ from pathlib import Path
 
 import requests
 
-TABELLEN = ["products", "batches", "voorraad_mutaties", "kanalen", "instellingen", "webshop_regels", "afwerking", "kosten"]
+TABELLEN = ["products", "batches", "voorraad_mutaties", "kanalen", "instellingen", "webshop_regels", "afwerking", "kosten", "materialen"]
 SLEUTELS = {
     "products": "sku",
     "batches": "id",
@@ -21,6 +21,7 @@ SLEUTELS = {
     "webshop_regels": "regel_id",
     "afwerking": "id",
     "kosten": "id",
+    "materialen": "id",
 }
 
 
@@ -164,6 +165,7 @@ def startdata() -> dict:
         ],
         "voorraad_mutaties": [],
         "afwerking": [],
+        "materialen": [],
         "kosten": [],
         "kanalen": [],
         "instellingen": [
