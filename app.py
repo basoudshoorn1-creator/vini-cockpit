@@ -89,7 +89,10 @@ if "batch_code" not in KOSTEN:
 KOSTEN["datum"] = pd.to_datetime(KOSTEN["datum"]).dt.date
 KOSTEN["bedrag_excl"] = pd.to_numeric(KOSTEN["bedrag_excl"]).fillna(0.0)
 MATERIALEN = T["materialen"] if not T["materialen"].empty else pd.DataFrame(
-    columns=["id", "naam", "sku", "per_fles", "voorraad", "geteld_op", "levertijd_dagen", "bestelgrootte"])
+    columns=["id", "naam", "sku", "per_fles", "voorraad", "geteld_op", "levertijd_dagen", "bestelgrootte", "verbruik"])
+if "verbruik" not in MATERIALEN:
+    MATERIALEN["verbruik"] = "productie"
+MATERIALEN["verbruik"] = MATERIALEN["verbruik"].fillna("productie")
 REDENEN = ["Sticker voorkant", "Etiket achterkant", "Dop", "Sluitzegel", "THT-stempel", "Batchcode", "Verpakking", "Anders"]
 
 
@@ -205,7 +208,8 @@ SNELHEID = logica.verkoopsnelheid(FLESSEN)
 
 def materiaal_status() -> pd.DataFrame:
     plan = logica.productieplanning(VOORRAAD, SNELHEID, producten, batches, INST)
-    return logica.materialen_status(MATERIALEN, batches, SNELHEID, plan, float(INST.get("materiaal_marge_weken", 3)))
+    return logica.materialen_status(MATERIALEN, batches, SNELHEID, plan, float(INST.get("materiaal_marge_weken", 3)),
+                                    REGELS)
 
 
 def euro(x: float) -> str:
@@ -1065,7 +1069,8 @@ def pagina_planning():
     marge = float(INST.get("materiaal_marge_weken", 3))
     st.caption(f"Bestel uiterlijk zo dat de levering binnen is terwijl je nog {marge:.0f} weken voorraad hebt "
                "(veiligheidsmarge, aan te passen bij ⚙️ Uitgangspunten bovenaan). Elke productiebatch die je logt, gaat "
-               "automatisch van de voorraad af.")
+               "automatisch van de voorraad af; dozen en tape gaan af per order (webshop uit de Shopify-export, retailers "
+               "uit Moneybird). Upload je de Shopify-export maandelijks, dan loopt het webshopverbruik tot dan achter.")
     ms = materiaal_status()
     if not ms.empty:
         st.dataframe(ms[["naam", "status", "bestel_voor", "voorraad", "weken", "per_week", "bestelpunt",
@@ -1079,37 +1084,47 @@ def pagina_planning():
             "nodig_volgende_batch": st.column_config.NumberColumn("Nodig voor volgende batch", format="%d"),
             "bestelgrootte": st.column_config.NumberColumn("Gebruikelijke bestelling", format="%d"),
             "status": "Status"})
-        c = st.columns([3, 2, 1])
-        welk = c[0].selectbox("Levering ontvangen", MATERIALEN["naam"], key="mat_ontv")
-        n_ontv = c[1].number_input("Aantal", min_value=0, step=100, key="mat_n")
-        c[2].write("")
-        if c[2].button("Bijboeken", key="mat_bij") and n_ontv:
+        c = st.columns([3, 2, 2, 1])
+        welk = c[0].selectbox("Materiaal", MATERIALEN["naam"], key="mat_ontv")
+        richting = c[1].radio("Soort", ["Levering ontvangen", "Afboeken"], key="mat_richting", label_visibility="collapsed",
+                              help="Afboeken: bijv. kerstdoosjes gebruikt, of iets kapot.")
+        n_ontv = c[2].number_input("Aantal", min_value=0, step=10, key="mat_n")
+        c[3].write("")
+        if c[3].button("Boeken", key="mat_bij") and n_ontv:
             rij = MATERIALEN[MATERIALEN["naam"] == welk].iloc[0]
-            db.wijzig("materialen", int(rij["id"]), {"voorraad": float(rij["voorraad"] or 0) + n_ontv})
+            teken = 1 if richting == "Levering ontvangen" else -1
+            db.wijzig("materialen", int(rij["id"]), {"voorraad": float(rij["voorraad"] or 0) + teken * n_ontv})
             ververs()
             st.rerun()
 
     with st.expander("✏️ Materialen en telling" + (" (begin hier)" if MATERIALEN.empty else "")):
-        st.caption("Eén regel per materiaal. 'Smaak' leeg = voor alle smaken (flessen, doppen); kies een smaak voor "
-                   "smaakgebonden stickers. Na een nieuwe telling: pas 'Geteld' en 'Telling' aan.")
+        st.caption("Eén regel per materiaal. 'Verbruik' bepaalt wanneer het van de voorraad afgaat. 'Smaak' alleen bij "
+                   "smaakgebonden stickers. 'Per stuk': hoeveel er per fles/doos/pakket opgaat (tape: bijv. 0,02 rol per "
+                   "pakket = 50 pakketten per rol). Na een nieuwe telling: pas 'Telling' en 'Geteld op' aan.")
         sku_van = {v: k for k, v in NAAM.items()}
         bew = MATERIALEN.copy()
         if bew.empty:
+            def rij_(naam, verbruik="productie", sku=None, per=1.0):
+                return {"naam": naam, "sku": sku, "per_fles": per, "voorraad": 0, "geteld_op": date.today(),
+                        "levertijd_dagen": 12, "bestelgrootte": None, "verbruik": verbruik}
             bew = pd.DataFrame([
-                {"naam": "Flessen", "sku": None, "per_fles": 1, "voorraad": 0, "geteld_op": date.today(), "levertijd_dagen": 12, "bestelgrootte": None},
-                {"naam": "Doppen", "sku": None, "per_fles": 1, "voorraad": 0, "geteld_op": date.today(), "levertijd_dagen": 12, "bestelgrootte": None},
-                *[{"naam": f"Sticker {n}", "sku": s_, "per_fles": 1, "voorraad": 0, "geteld_op": date.today(),
-                   "levertijd_dagen": 12, "bestelgrootte": None} for s_, n in NAAM.items()]])
+                rij_("Flessen"), rij_("Doppen"), *[rij_(f"Sticker {n}", sku=s_) for s_, n in NAAM.items()],
+                rij_("Dozen retailers (12 flessen)", "retailer_12"), rij_("Dozen 1 fles (webshop)", "webshop_1"),
+                rij_("Dozen 2 flessen (webshop)", "webshop_2"), rij_("Dozen 3 flessen (webshop)", "webshop_3"),
+                rij_("Kerstdoosjes", "handmatig"), rij_("Tape (rollen)", "pakket", per=0.02)])
             bew["id"] = None
         bew["smaak"] = bew["sku"].map(lambda x: NAAM.get(x, "") if isinstance(x, str) else "")
         bew["geteld_op"] = pd.to_datetime(bew["geteld_op"]).dt.date
         bew["verwijderen"] = False
-        tab = st.data_editor(bew[["id", "naam", "smaak", "per_fles", "voorraad", "geteld_op", "levertijd_dagen",
+        bew["verbruik"] = bew["verbruik"].map(lambda v: logica.VERBRUIK.get(v, logica.VERBRUIK["productie"]))
+        tab = st.data_editor(bew[["id", "naam", "verbruik", "smaak", "per_fles", "voorraad", "geteld_op", "levertijd_dagen",
                                   "bestelgrootte", "verwijderen"]], num_rows="dynamic", hide_index=True,
                              use_container_width=True, key="mat_editor", disabled=["id"], column_config={
                                  "id": None, "naam": st.column_config.TextColumn("Materiaal", required=True),
+                                 "verbruik": st.column_config.SelectboxColumn("Verbruik", options=list(logica.VERBRUIK.values()),
+                                                                              default=logica.VERBRUIK["productie"]),
                                  "smaak": st.column_config.SelectboxColumn("Smaak", options=["", *NAAM.values()]),
-                                 "per_fles": st.column_config.NumberColumn("Per fles", min_value=0.0, step=0.5, default=1),
+                                 "per_fles": st.column_config.NumberColumn("Per stuk", min_value=0.0, step=0.01, default=1),
                                  "voorraad": st.column_config.NumberColumn("Telling", min_value=0, step=1, default=0),
                                  "geteld_op": st.column_config.DateColumn("Geteld op", format="DD-MM-YYYY",
                                                                           default=date.today()),
@@ -1120,7 +1135,9 @@ def pagina_planning():
             for r in tab.to_dict("records"):
                 if not str(r.get("naam") or "").strip():
                     continue
+                verbruik_van = {v: k for k, v in logica.VERBRUIK.items()}
                 velden = {"naam": str(r["naam"]).strip(), "sku": sku_van.get(r.get("smaak") or "") or None,
+                          "verbruik": verbruik_van.get(r.get("verbruik"), "productie"),
                           "per_fles": float(r.get("per_fles") or 1), "voorraad": float(r.get("voorraad") or 0),
                           "geteld_op": r.get("geteld_op") or date.today(),
                           "levertijd_dagen": int(r.get("levertijd_dagen") or 12),
