@@ -563,10 +563,47 @@ def target_voortgang(regels: pd.DataFrame, targets: list[dict], vandaag: date | 
 # ---------------------------------------------------------------------------
 
 
+VERBRUIK = {
+    "productie": "Per fles bij productie",
+    "retailer_12": "Retailerdoos (per 12 flessen)",
+    "webshop_1": "Webshopdoos 1 fles",
+    "webshop_2": "Webshopdoos 2 flessen",
+    "webshop_3": "Webshopdoos 3 flessen",
+    "pakket": "Per pakket (tape e.d.)",
+    "handmatig": "Handmatig afboeken",
+}
+
+
+def verpakkingen(regels: pd.DataFrame, vanaf: date, tot: date) -> dict:
+    """Hoeveel dozen en pakketten de orders in een periode gebruikten.
+    Webshop: per order 3-dozen, en de rest in een 1- of 2-doos (4 flessen = 3 + 1). Afhaalorders niet.
+    Retailers/groothandel: 1 doos per 12 flessen per factuur, naar boven afgerond."""
+    r = regels[(regels["datum"] > vanaf) & (regels["datum"] <= tot)]
+    uit = {"webshop_1": 0, "webshop_2": 0, "webshop_3": 0, "retailer_12": 0, "pakket": 0}
+    web = r[r["kanaal"] == "webshop"]
+    if not web.empty:
+        afhaal = set(web.loc[web["omschrijving"] == "Afhalen", "order_id"])
+        n = web[web["sku"].notna() & ~web["order_id"].isin(afhaal)].groupby("order_id")["aantal"].sum()
+        n = n[n > 0].round().astype(int)
+        uit["webshop_3"] = int((n // 3).sum())
+        uit["webshop_1"] = int((n % 3 == 1).sum())
+        uit["webshop_2"] = int((n % 3 == 2).sum())
+        uit["pakket"] += len(n)
+    b2b = r[r["kanaal"].isin(["retailer", "groothandel"]) & r["sku"].notna()]
+    if not b2b.empty:
+        per_order = b2b.groupby("order_id")["aantal"].sum()
+        dozen = int(sum(-(-int(round(x)) // 12) for x in per_order if x > 0))
+        uit["retailer_12"] = dozen
+        uit["pakket"] += dozen
+    return uit
+
+
 def materialen_status(materialen: pd.DataFrame, batches: pd.DataFrame, snelheid: pd.Series,
-                      planning: pd.DataFrame | None, marge_weken: float, vandaag: date | None = None) -> pd.DataFrame:
-    """Huidige voorraad per materiaal (telling − verbruik door batches sindsdien), verbruik per week
-    (op basis van verkoopsnelheid) en de uiterste besteldatum: levertijd + veiligheidsmarge."""
+                      planning: pd.DataFrame | None, marge_weken: float, regels: pd.DataFrame | None = None,
+                      vandaag: date | None = None) -> pd.DataFrame:
+    """Huidige voorraad per materiaal (telling − verbruik sindsdien), verbruik per week en de uiterste
+    besteldatum: levertijd + veiligheidsmarge. Productiematerialen gaan af per gelogde batch,
+    dozen en tape per order (uit Shopify en Moneybird)."""
     vandaag = vandaag or date.today()
     if materialen.empty:
         return pd.DataFrame()
@@ -577,17 +614,28 @@ def materialen_status(materialen: pd.DataFrame, batches: pd.DataFrame, snelheid:
     eerstvolgende = 0.0
     if planning is not None and not planning.empty and planning["produceren_voor"].notna().any():
         eerstvolgende = float(planning.loc[planning["produceren_voor"].dropna().sort_values().index[0], "advies_batch"] or 0)
+    regels = regels if regels is not None else pd.DataFrame(columns=["datum", "kanaal", "sku", "order_id", "aantal", "omschrijving"])
+    recent = verpakkingen(regels, vandaag - timedelta(weeks=8), vandaag) if not regels.empty else {}
     rijen = []
     for m in materialen.itertuples():
+        soort = getattr(m, "verbruik", None) or "productie"
         sku = m.sku if isinstance(m.sku, str) and m.sku else None
-        per_fles = float(m.per_fles or 1)
+        per = float(m.per_fles or 1)
         geteld = pd.to_datetime(m.geteld_op).date()
-        sinds = b[(b["productiedatum"] > geteld) & ((b["sku"] == sku) if sku else True)]
-        voorraad = float(m.voorraad or 0) - float(sinds["aantal"].sum()) * per_fles
-        per_week = (float(snelheid.get(sku, 0)) if sku else float(snelheid.sum())) * per_fles
+        nodig_batch = 0.0
+        if soort == "productie":
+            sinds = b[(b["productiedatum"] > geteld) & ((b["sku"] == sku) if sku else True)]
+            gebruikt = float(sinds["aantal"].sum()) * per
+            per_week = (float(snelheid.get(sku, 0)) if sku else float(snelheid.sum())) * per
+            nodig_batch = (advies.get(sku, 0) if sku else eerstvolgende) * per
+        elif soort == "handmatig":
+            gebruikt, per_week = 0.0, 0.0
+        else:
+            gebruikt = verpakkingen(regels, geteld, vandaag).get(soort, 0) * per if not regels.empty else 0.0
+            per_week = recent.get(soort, 0) * per / 8
+        voorraad = float(m.voorraad or 0) - gebruikt
         levertijd = int(m.levertijd_dagen or 12)
         bestelpunt = per_week * (levertijd / 7 + marge_weken)
-        nodig_batch = (advies.get(sku, 0) if sku else eerstvolgende) * per_fles
         if per_week > 0:
             weken = voorraad / per_week
             bestel_voor = vandaag + timedelta(weeks=max(weken - marge_weken, 0)) - timedelta(days=levertijd)
@@ -599,6 +647,8 @@ def materialen_status(materialen: pd.DataFrame, batches: pd.DataFrame, snelheid:
             status = "🟠 te weinig voor volgende batch"
         elif bestel_voor and bestel_voor <= vandaag + timedelta(days=14):
             status = "🟠 binnenkort bestellen"
+        elif soort == "handmatig":
+            status = "✋ handmatig"
         elif per_week == 0:
             status = "— geen verbruik"
         else:
