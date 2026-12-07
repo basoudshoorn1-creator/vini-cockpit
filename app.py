@@ -224,6 +224,33 @@ def maand_label(d: date) -> str:
     return f"{MAANDEN[d.month - 1]} {str(d.year)[2:]}"
 
 
+def staaf_per_periode(df: pd.DataFrame, waarde: str, kleur: str, kleuren: dict | None, ylabel: str,
+                      per: str = "maand", titel: str | None = None, euro_totaal: bool = False, hoogte: int = 340):
+    """Gestapelde staafgrafiek per maand of week, met nette labels (geen datum-as), lege periodes als 0
+    en het totaal boven elke staaf. df heeft een kolom 'p' met de eerste dag van de periode."""
+    if df.empty:
+        return px.bar(title=titel)
+    stap = (lambda d: (d.replace(day=28) + timedelta(days=4)).replace(day=1)) if per == "maand" \
+        else (lambda d: d + timedelta(days=7))
+    perioden, d = [], min(df["p"])
+    while d <= max(df["p"]):
+        perioden.append(d)
+        d = stap(d)
+    label = maand_label if per == "maand" else (lambda d: f"wk {d.isocalendar()[1]}")
+    df = df.assign(periode=df["p"].map(label))
+    volgorde = [label(x) for x in perioden]
+    fig = px.bar(df, x="periode", y=waarde, color=kleur, color_discrete_map=kleuren, title=titel,
+                 category_orders={"periode": volgorde}, labels={waarde: ylabel, "periode": ""})
+    fig.update_xaxes(type="category", categoryorder="array", categoryarray=volgorde)
+    totaal = df.groupby("periode")[waarde].sum()
+    for x in volgorde:
+        t = float(totaal.get(x, 0))
+        fig.add_annotation(x=x, y=t, text=(euro(t) if euro_totaal else f"{t:.0f}"), showarrow=False, yshift=10,
+                           font=dict(size=11))
+    fig.update_layout(legend_title_text="", height=hoogte, margin=dict(t=40 if titel else 20, b=10))
+    return fig
+
+
 # ---------------------------------------------------------------------------
 # Pagina's
 # ---------------------------------------------------------------------------
@@ -328,13 +355,12 @@ def pagina_overzicht():
             st.markdown(m)
 
     st.subheader("Omzet per maand")
-    per_maand = REGELS.assign(maand=REGELS["datum"].map(lambda d: d.replace(day=1)))
-    per_maand = per_maand.groupby(["maand", "kanaal"], as_index=False)["omzet_excl"].sum()
-    per_maand = per_maand[per_maand["maand"] >= vandaag.replace(day=1) - timedelta(days=365)]
-    fig = px.bar(per_maand, x="maand", y="omzet_excl", color="kanaal", color_discrete_map=KANAAL_KLEUR,
-                 labels={"omzet_excl": "Omzet excl. btw (€)", "maand": ""})
-    fig.update_layout(legend_title_text="", height=360, margin=dict(t=10, b=10))
-    st.plotly_chart(fig, use_container_width=True)
+    per_maand = REGELS.assign(p=REGELS["datum"].map(lambda d: d.replace(day=1)))
+    per_maand = per_maand.groupby(["p", "kanaal"], as_index=False)["omzet_excl"].sum()
+    per_maand = per_maand[per_maand["p"] >= vandaag.replace(day=1) - timedelta(days=365)]
+    st.plotly_chart(staaf_per_periode(per_maand, "omzet_excl", "kanaal", KANAAL_KLEUR, "Omzet excl. btw (€)",
+                                      euro_totaal=True, hoogte=360), use_container_width=True)
+    st.caption("Lopende maand is nog niet compleet. Webshop loopt tot je laatste Shopify-export.")
 
 
 def pagina_productie():
@@ -680,15 +706,11 @@ def pagina_sales():
 
     c1, c2 = st.columns(2)
     per_kanaal = f.assign(p=f["datum"].map(periode_van)).groupby(["p", "kanaal"], as_index=False)["aantal"].sum()
-    fig = px.bar(per_kanaal, x="p", y="aantal", color="kanaal", color_discrete_map=KANAAL_KLEUR,
-                 labels={"aantal": "Flessen", "p": ""}, title="Flessen per kanaal")
-    fig.update_layout(legend_title_text="", height=340)
-    c1.plotly_chart(fig, use_container_width=True)
+    c1.plotly_chart(staaf_per_periode(per_kanaal, "aantal", "kanaal", KANAAL_KLEUR, "Flessen", per=groep,
+                                      titel="Flessen per kanaal"), use_container_width=True)
     per_smaak = f.assign(p=f["datum"].map(periode_van)).groupby(["p", "smaak"], as_index=False)["aantal"].sum()
-    fig = px.bar(per_smaak, x="p", y="aantal", color="smaak", color_discrete_map=SKU_KLEUR,
-                 labels={"aantal": "Flessen", "p": ""}, title="Flessen per smaak")
-    fig.update_layout(legend_title_text="", height=340)
-    c2.plotly_chart(fig, use_container_width=True)
+    c2.plotly_chart(staaf_per_periode(per_smaak, "aantal", "smaak", SKU_KLEUR, "Flessen", per=groep,
+                                      titel="Flessen per smaak"), use_container_width=True)
 
     st.subheader("Per kanaal")
     tabel = f.pivot_table(index="kanaal", columns="smaak", values="aantal", aggfunc="sum", fill_value=0)
@@ -958,12 +980,10 @@ def pagina_kosten():
 
     per = KOSTEN[KOSTEN["datum"] >= vanaf].copy()
     if not per.empty:
-        per["maand"] = pd.to_datetime(per["datum"]).dt.to_period("M").dt.to_timestamp()
-        fig = px.bar(per.groupby(["maand", "categorie"], as_index=False)["bedrag_excl"].sum(), x="maand", y="bedrag_excl",
-                     color="categorie", labels={"bedrag_excl": "€ excl. btw", "maand": "", "categorie": ""},
-                     title="Kosten per maand")
-        fig.update_layout(height=340, legend_title_text="")
-        st.plotly_chart(fig, use_container_width=True)
+        per["p"] = per["datum"].map(lambda d: d.replace(day=1))
+        st.plotly_chart(staaf_per_periode(per.groupby(["p", "categorie"], as_index=False)["bedrag_excl"].sum(),
+                                          "bedrag_excl", "categorie", None, "€ excl. btw", titel="Kosten per maand",
+                                          euro_totaal=True), use_container_width=True)
         st.dataframe(per.groupby("categorie", as_index=False)["bedrag_excl"].sum().sort_values("bedrag_excl", ascending=False),
                      hide_index=True, use_container_width=True, column_config={
                          "categorie": "Categorie", "bedrag_excl": st.column_config.NumberColumn("Totaal excl. btw", format="€ %.2f")})
@@ -1055,14 +1075,6 @@ def pagina_planning():
                     st.caption(f"Begrensd door THT: meer dan ~{r.max_batch_tht:.0f} verkoop je niet op tijd.")
             else:
                 st.caption(r.status)
-    prog = logica.voorraad_prognose(VOORRAAD, SNELHEID, producten)
-    fig = px.line(prog, x="week", y="flessen", color="smaak", color_discrete_map=SKU_KLEUR,
-                  title="Verwachte voorraad als je niets produceert", labels={"week": "", "flessen": "Flessen"})
-    buffer_lijn = float(SNELHEID.mean() * float(INST.get("planning_buffer_weken", 2))) if len(SNELHEID) else 0
-    if buffer_lijn:
-        fig.add_hline(y=buffer_lijn, line_dash="dot", annotation_text="buffer", opacity=0.5)
-    fig.update_layout(height=360, legend_title_text="")
-    st.plotly_chart(fig, use_container_width=True)
     gz = logica.retailer_gezondheid(FLESSEN, producten)
     if not gz.empty:
         komend = gz[gz["dagen_tot_verwacht"].notna() & (gz["dagen_tot_verwacht"] <= 28)]
