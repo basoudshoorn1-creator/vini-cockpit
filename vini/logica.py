@@ -636,13 +636,23 @@ def materialen_status(materialen: pd.DataFrame, batches: pd.DataFrame, snelheid:
         voorraad = float(m.voorraad or 0) - gebruikt
         levertijd = int(m.levertijd_dagen or 12)
         bestelpunt = per_week * (levertijd / 7 + marge_weken)
+        besteld = float(getattr(m, "besteld_aantal", 0) or 0)
+        besteld = besteld if besteld == besteld else 0.0  # NaN
+        besteld_op = pd.to_datetime(getattr(m, "besteld_op", None), errors="coerce")
+        verwacht = (besteld_op.date() + timedelta(days=levertijd)) if besteld and pd.notna(besteld_op) else None
         if per_week > 0:
             weken = voorraad / per_week
-            bestel_voor = vandaag + timedelta(weeks=max(weken - marge_weken, 0)) - timedelta(days=levertijd)
+            # Met een lopende bestelling: is voorraad + bestelling genoeg tot na de volgende levertijd?
+            weken_incl = (voorraad + besteld) / per_week
+            bestel_voor = vandaag + timedelta(weeks=max(weken_incl - marge_weken, 0)) - timedelta(days=levertijd)
         else:
             weken, bestel_voor = None, None
-        if bestel_voor and bestel_voor <= vandaag:
-            status = "🔴 nu bestellen"
+        if besteld and verwacht and verwacht < vandaag:
+            status = f"⚠️ levering te laat (verwacht {verwacht:%d-%m})"
+        elif bestel_voor and bestel_voor <= vandaag:
+            status = "🔴 nu bestellen" + (" (ook met bestelling te weinig)" if besteld else "")
+        elif besteld:
+            status = f"📦 besteld · verwacht {verwacht:%d-%m}" if verwacht else "📦 besteld"
         elif voorraad < nodig_batch:
             status = "🟠 te weinig voor volgende batch"
         elif bestel_voor and bestel_voor <= vandaag + timedelta(days=14):
@@ -655,5 +665,6 @@ def materialen_status(materialen: pd.DataFrame, batches: pd.DataFrame, snelheid:
             status = "🟢 genoeg"
         rijen.append({"id": m.id, "naam": m.naam, "voorraad": voorraad, "per_week": per_week, "weken": weken,
                       "bestelpunt": bestelpunt, "bestel_voor": bestel_voor, "nodig_volgende_batch": nodig_batch,
-                      "bestelgrootte": m.bestelgrootte, "status": status})
+                      "bestelgrootte": m.bestelgrootte, "besteld": besteld or None, "verwacht": verwacht,
+                      "status": status})
     return pd.DataFrame(rijen)
