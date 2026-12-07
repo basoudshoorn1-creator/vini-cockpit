@@ -89,7 +89,11 @@ if "batch_code" not in KOSTEN:
 KOSTEN["datum"] = pd.to_datetime(KOSTEN["datum"]).dt.date
 KOSTEN["bedrag_excl"] = pd.to_numeric(KOSTEN["bedrag_excl"]).fillna(0.0)
 MATERIALEN = T["materialen"] if not T["materialen"].empty else pd.DataFrame(
-    columns=["id", "naam", "sku", "per_fles", "voorraad", "geteld_op", "levertijd_dagen", "bestelgrootte", "verbruik"])
+    columns=["id", "naam", "sku", "per_fles", "voorraad", "geteld_op", "levertijd_dagen", "bestelgrootte", "verbruik",
+             "besteld_aantal", "besteld_op"])
+for _kol in ["besteld_aantal", "besteld_op"]:
+    if _kol not in MATERIALEN:
+        MATERIALEN[_kol] = None
 if "verbruik" not in MATERIALEN:
     MATERIALEN["verbruik"] = "productie"
 MATERIALEN["verbruik"] = MATERIALEN["verbruik"].fillna("productie")
@@ -289,6 +293,8 @@ def pagina_overzicht():
 
     meldingen = []
     ms = materiaal_status()
+    for r in (ms[ms["status"].str.startswith("⚠️")].itertuples() if not ms.empty else []):
+        meldingen.append(f"📦 **{r.naam}**: {r.status.removeprefix('⚠️ ')}, {r.besteld:.0f} besteld. Even navragen bij de leverancier?")
     for r in (ms[ms["status"].str.startswith(("🔴", "🟠"))].itertuples() if not ms.empty else []):
         wanneer = "nu" if r.bestel_voor is None or r.bestel_voor <= vandaag else f"vóór {r.bestel_voor:%d-%m}"
         meldingen.append(f"📦 **{r.naam}** bestellen ({wanneer}): nog ~{r.voorraad:.0f}, genoeg voor "
@@ -1073,7 +1079,7 @@ def pagina_planning():
                "uit Moneybird). Upload je de Shopify-export maandelijks, dan loopt het webshopverbruik tot dan achter.")
     ms = materiaal_status()
     if not ms.empty:
-        st.dataframe(ms[["naam", "status", "bestel_voor", "voorraad", "weken", "per_week", "bestelpunt",
+        st.dataframe(ms[["naam", "status", "bestel_voor", "voorraad", "besteld", "weken", "per_week", "bestelpunt",
                          "nodig_volgende_batch", "bestelgrootte"]], hide_index=True, use_container_width=True, column_config={
             "naam": "Materiaal", "voorraad": st.column_config.NumberColumn("Op voorraad (nu)", format="%d"),
             "per_week": st.column_config.NumberColumn("Verbruik/week", format="%.0f"),
@@ -1081,19 +1087,27 @@ def pagina_planning():
             "bestelpunt": st.column_config.NumberColumn("Bestellen bij", format="%d",
                                                         help="Verbruik tijdens levertijd + veiligheidsmarge"),
             "bestel_voor": st.column_config.DateColumn("Bestellen vóór", format="DD-MM-YYYY"),
+            "besteld": st.column_config.NumberColumn("Besteld", format="%d"),
             "nodig_volgende_batch": st.column_config.NumberColumn("Nodig voor volgende batch", format="%d"),
             "bestelgrootte": st.column_config.NumberColumn("Gebruikelijke bestelling", format="%d"),
             "status": "Status"})
         c = st.columns([3, 2, 2, 1])
         welk = c[0].selectbox("Materiaal", MATERIALEN["naam"], key="mat_ontv")
-        richting = c[1].radio("Soort", ["Levering ontvangen", "Afboeken"], key="mat_richting", label_visibility="collapsed",
-                              help="Afboeken: bijv. kerstdoosjes gebruikt, of iets kapot.")
+        richting = c[1].radio("Soort", ["Besteld", "Levering ontvangen", "Afboeken"], key="mat_richting",
+                              label_visibility="collapsed",
+                              help="Besteld: stopt de bestelreminder tot de levering. Levering ontvangen: telt het op "
+                                   "en sluit de bestelling. Afboeken: bijv. kerstdoosjes gebruikt, of iets kapot.")
         n_ontv = c[2].number_input("Aantal", min_value=0, step=10, key="mat_n")
         c[3].write("")
         if c[3].button("Boeken", key="mat_bij") and n_ontv:
             rij = MATERIALEN[MATERIALEN["naam"] == welk].iloc[0]
-            teken = 1 if richting == "Levering ontvangen" else -1
-            db.wijzig("materialen", int(rij["id"]), {"voorraad": float(rij["voorraad"] or 0) + teken * n_ontv})
+            if richting == "Besteld":
+                db.wijzig("materialen", int(rij["id"]), {"besteld_aantal": n_ontv, "besteld_op": date.today()})
+            elif richting == "Levering ontvangen":
+                db.wijzig("materialen", int(rij["id"]), {"voorraad": float(rij["voorraad"] or 0) + n_ontv,
+                                                         "besteld_aantal": None, "besteld_op": None})
+            else:
+                db.wijzig("materialen", int(rij["id"]), {"voorraad": float(rij["voorraad"] or 0) - n_ontv})
             ververs()
             st.rerun()
 
