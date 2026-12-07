@@ -665,6 +665,7 @@ def materialen_status(materialen: pd.DataFrame, batches: pd.DataFrame, snelheid:
             status = "🟢 genoeg"
         rijen.append({"id": m.id, "naam": m.naam, "voorraad": voorraad, "per_week": per_week, "weken": weken,
                       "bestelpunt": bestelpunt, "bestel_voor": bestel_voor, "nodig_volgende_batch": nodig_batch,
-                      "bestelgrootte": m.bestelgrootte, "besteld": besteld or None, "verwacht": verwacht,
+                      "bestelgrootte": m.bestelgrootte, "besteld": besteld or None,
+                      "besteld_op": besteld_op.date() if besteld and pd.notna(besteld_op) else None, "verwacht": verwacht,
                       "status": status})
     return pd.DataFrame(rijen)
