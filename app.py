@@ -1079,7 +1079,7 @@ def pagina_planning():
                "uit Moneybird). Upload je de Shopify-export maandelijks, dan loopt het webshopverbruik tot dan achter.")
     ms = materiaal_status()
     if not ms.empty:
-        st.dataframe(ms[["naam", "status", "bestel_voor", "voorraad", "besteld", "weken", "per_week", "bestelpunt",
+        st.dataframe(ms[["naam", "status", "bestel_voor", "voorraad", "besteld", "besteld_op", "verwacht", "weken", "per_week", "bestelpunt",
                          "nodig_volgende_batch", "bestelgrootte"]], hide_index=True, use_container_width=True, column_config={
             "naam": "Materiaal", "voorraad": st.column_config.NumberColumn("Op voorraad (nu)", format="%d"),
             "per_week": st.column_config.NumberColumn("Verbruik/week", format="%.0f"),
@@ -1088,21 +1088,26 @@ def pagina_planning():
                                                         help="Verbruik tijdens levertijd + veiligheidsmarge"),
             "bestel_voor": st.column_config.DateColumn("Bestellen vóór", format="DD-MM-YYYY"),
             "besteld": st.column_config.NumberColumn("Besteld", format="%d"),
+            "besteld_op": st.column_config.DateColumn("Besteld op", format="DD-MM-YYYY"),
+            "verwacht": st.column_config.DateColumn("Verwachte levering", format="DD-MM-YYYY"),
             "nodig_volgende_batch": st.column_config.NumberColumn("Nodig voor volgende batch", format="%d"),
             "bestelgrootte": st.column_config.NumberColumn("Gebruikelijke bestelling", format="%d"),
             "status": "Status"})
-        c = st.columns([3, 2, 2, 1])
+        c = st.columns([3, 2, 2, 2, 1])
         welk = c[0].selectbox("Materiaal", MATERIALEN["naam"], key="mat_ontv")
         richting = c[1].radio("Soort", ["Besteld", "Levering ontvangen", "Afboeken"], key="mat_richting",
                               label_visibility="collapsed",
                               help="Besteld: stopt de bestelreminder tot de levering. Levering ontvangen: telt het op "
                                    "en sluit de bestelling. Afboeken: bijv. kerstdoosjes gebruikt, of iets kapot.")
         n_ontv = c[2].number_input("Aantal", min_value=0, step=10, key="mat_n")
-        c[3].write("")
-        if c[3].button("Boeken", key="mat_bij") and n_ontv:
+        besteld_op = c[3].date_input("Besteld op", date.today(), format="DD-MM-YYYY", key="mat_datum",
+                                     disabled=richting != "Besteld", help="Alleen bij 'Besteld'. De verwachte levering "
+                                                                         "is deze datum + de levertijd.")
+        c[4].write("")
+        if c[4].button("Boeken", key="mat_bij") and n_ontv:
             rij = MATERIALEN[MATERIALEN["naam"] == welk].iloc[0]
             if richting == "Besteld":
-                db.wijzig("materialen", int(rij["id"]), {"besteld_aantal": n_ontv, "besteld_op": date.today()})
+                db.wijzig("materialen", int(rij["id"]), {"besteld_aantal": n_ontv, "besteld_op": besteld_op})
             elif richting == "Levering ontvangen":
                 db.wijzig("materialen", int(rij["id"]), {"voorraad": float(rij["voorraad"] or 0) + n_ontv,
                                                          "besteld_aantal": None, "besteld_op": None})
