@@ -28,6 +28,8 @@ SLEUTELS = {
 def _json(o):
     if isinstance(o, (date, datetime)):
         return o.isoformat()
+    if hasattr(o, "item"):  # numpy-getallen
+        return o.item()
     raise TypeError(type(o))
 
 
@@ -36,6 +38,7 @@ class SupabaseDB:
 
     def __init__(self, url: str, sleutel: str):
         self.basis = url.rstrip("/") + "/rest/v1"
+        self.opslag = url.rstrip("/") + "/storage/v1"
         self.headers = {"apikey": sleutel, "Content-Type": "application/json"}
         if not sleutel.startswith("sb_"):  # oude JWT-sleutels willen ook Bearer
             self.headers["Authorization"] = f"Bearer {sleutel}"
@@ -85,6 +88,22 @@ class SupabaseDB:
         k = SLEUTELS[tabel]
         r = requests.delete(f"{self.basis}/{tabel}", headers=self.headers, params={k: f"eq.{sleutel}"}, timeout=20)
         self._check(r)
+
+    # Foto's (pH-bewijs) in de privé-bucket 'batch-fotos'
+    def bewaar_foto(self, pad: str, inhoud: bytes, soort: str = "image/jpeg"):
+        h = {k: v for k, v in self.headers.items() if k != "Content-Type"}
+        h.update({"Content-Type": soort, "x-upsert": "false"})
+        if "Authorization" not in h:
+            h["Authorization"] = f"Bearer {h['apikey']}"
+        r = requests.post(f"{self.opslag}/object/batch-fotos/{pad}", headers=h, data=inhoud, timeout=60)
+        self._check(r)
+
+    def lees_foto(self, pad: str) -> bytes | None:
+        h = {k: v for k, v in self.headers.items() if k != "Content-Type"}
+        if "Authorization" not in h:
+            h["Authorization"] = f"Bearer {h['apikey']}"
+        r = requests.get(f"{self.opslag}/object/batch-fotos/{pad}", headers=h, timeout=60)
+        return r.content if r.status_code == 200 else None
 
 
 class LokaleDB:
@@ -140,6 +159,15 @@ class LokaleDB:
             bestaand[str(rij[k])] = rij
         data[tabel] = list(bestaand.values())
         self._bewaar(data)
+
+    def bewaar_foto(self, pad, inhoud, soort="image/jpeg"):
+        doel = self.pad.parent / "fotos" / pad
+        doel.parent.mkdir(parents=True, exist_ok=True)
+        doel.write_bytes(inhoud)
+
+    def lees_foto(self, pad):
+        doel = self.pad.parent / "fotos" / pad
+        return doel.read_bytes() if doel.exists() else None
 
     def verwijder(self, tabel, sleutel):
         data = self._laad()

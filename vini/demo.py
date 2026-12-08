@@ -40,7 +40,7 @@ def demo_startdata() -> dict:
         status = "quarantaine" if ph > 4.0 else "vrijgegeven"
         batches.append({
             "id": nr, "code": f"B{i + 1:03d}", "sku": sku, "productiedatum": dag.isoformat(),
-            "tht": (dag + timedelta(days=270)).isoformat(), "aantal": n, "liters": n * 0.25, "ph": ph,
+            "tht": (dag + timedelta(days=270)).isoformat(), "aantal": n, "ph": ph,
             "machine_gereinigd": True, "flessen_geinspecteerd": True, "afdichting_getest": True,
             "label_correct": True, "allergenen_vermeld": True, "uitvoerder": "Demo",
             "status": status, "is_beginvoorraad": False, "notitie": None,
@@ -61,6 +61,14 @@ def demo_startdata() -> dict:
          "levertijd_dagen": 12, "bestelgrootte": 1000},
         {"id": 3, "naam": "Sticker Spicy", "sku": "VIN-S-001", "per_fles": 1, "voorraad": 150, "geteld_op": "2026-10-01",
          "levertijd_dagen": 12, "bestelgrootte": 500},
+        {"id": 4, "naam": "Dozen 3 flessen (webshop)", "sku": None, "per_fles": 1, "voorraad": 60, "geteld_op": "2026-10-01",
+         "levertijd_dagen": 12, "bestelgrootte": 100, "verbruik": "webshop_3"},
+        {"id": 5, "naam": "Dozen retailers (12 flessen)", "sku": None, "per_fles": 1, "voorraad": 40, "geteld_op": "2026-10-01",
+         "levertijd_dagen": 12, "bestelgrootte": 50, "verbruik": "retailer_12"},
+        {"id": 6, "naam": "Tape (rollen)", "sku": None, "per_fles": 0.02, "voorraad": 4, "geteld_op": "2026-10-01",
+         "levertijd_dagen": 12, "bestelgrootte": 6, "verbruik": "pakket"},
+        {"id": 7, "naam": "Kerstdoosjes", "sku": None, "per_fles": 1, "voorraad": 40, "geteld_op": "2026-10-01",
+         "levertijd_dagen": 12, "bestelgrootte": 50, "verbruik": "handmatig"},
     ]
     return d
 

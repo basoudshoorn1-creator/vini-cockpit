@@ -109,7 +109,8 @@ def verdeel_batches(flessen: pd.DataFrame, batches: pd.DataFrame, mutaties: pd.D
     b = b.sort_values(["sku", "is_beginvoorraad", "productiedatum", "_tht", "_nr", "id"],
                       ascending=[True, False, True, True, True, True], na_position="last").drop(columns=["_tht", "_nr"])
 
-    uit = flessen[(flessen["datum"] >= startdatum) & flessen["sku"].notna()][
+    # De telling is de stand aan het eind van de teldag: verkopen op die dag zelf zitten er al in.
+    uit = flessen[(flessen["datum"] > startdatum) & flessen["sku"].notna()][
         ["datum", "sku", "aantal", "klant", "kanaal", "order_id", "batch_hint"]
     ].copy()
     if not mutaties.empty:
@@ -492,8 +493,6 @@ def kosten_per_batch(kosten: pd.DataFrame, batches: pd.DataFrame) -> pd.DataFram
     b["direct_per_fles"] = b["direct"] / b["aantal"].where(b["aantal"] > 0)
     b["algemeen_per_fles"] = alg_per_fles
     b["kostprijs_per_fles"] = b["direct_per_fles"].fillna(0) + alg_per_fles
-    b["liters"] = pd.to_numeric(b.get("liters"), errors="coerce")
-    b["flessen_per_liter"] = b["aantal"] / b["liters"].where(b["liters"] > 0)
     return b.sort_values("productiedatum", ascending=False)
 
 
