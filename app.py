@@ -17,7 +17,7 @@ from vini.demo import demo_startdata, demo_verkopen
 
 st.set_page_config(page_title="Vini Cockpit", page_icon="🫒", layout="wide")
 
-KANAAL_KLEUR = {"webshop": "#C4161C", "retailer": "#5B0A63", "groothandel": "#6B3A08",
+KANAAL_KLEUR = {"webshop": "#C4161C", "retailer": "#5B0A63", "groothandel": "#6B3A08", "zakelijk": "#2F6B4F",
                 "overig": "#888780", "eigen mutatie": "#B5A642"}
 MAANDEN = ["jan", "feb", "mrt", "apr", "mei", "jun", "jul", "aug", "sep", "okt", "nov", "dec"]
 
@@ -116,7 +116,7 @@ def afspraak_voor(klant: str) -> float | None:
 
 def prijs_per_factuur() -> pd.DataFrame:
     """Gemiddelde prijs per fles per B2B-factuur, naast de afgesproken prijs."""
-    b2b = FLESSEN[FLESSEN["kanaal"].isin(["retailer", "groothandel"])]
+    b2b = FLESSEN[FLESSEN["kanaal"].isin(["retailer", "groothandel", "zakelijk"])]
     if b2b.empty:
         return pd.DataFrame(columns=["order_id", "klant", "datum", "flessen", "prijs", "afspraak", "verschil"])
     pf = b2b.groupby(["order_id", "klant"], as_index=False).agg(
@@ -435,11 +435,10 @@ def pagina_productie():
         maatregel = st.text_input("Corrigerende maatregel (indien nodig)")
 
         st.markdown("**Klaar voor verkoop?**")
-        c = st.columns([2, 1, 3])
-        klaar = c[0].radio("Status flessen", ["Helemaal klaar", "Nog niet helemaal klaar"], horizontal=False)
-        niet_klaar = c[1].number_input("Waarvan nog niet klaar", min_value=0, step=1, value=0,
-                                       help="Leeg/0 bij 'nog niet helemaal klaar' = alle flessen.")
-        mist = c[2].multiselect("Wat mist er nog", REDENEN,
+        c = st.columns([1, 2])
+        niet_klaar = c[0].number_input("Aantal nog niet klaar", min_value=0, step=1, value=0,
+                                       help="0 = alle flessen zijn helemaal klaar.")
+        mist = c[1].multiselect("Wat mist er nog", REDENEN,
                                 help="Ontbreekt de dop, dan hoeft afdichting nog niet afgevinkt; ontbreekt een etiket, "
                                      "dan label en allergenen nog niet.")
         opslaan = st.form_submit_button("Batch vastleggen", type="primary")
@@ -455,13 +454,13 @@ def pagina_productie():
             fouten.append("Vul de gemeten pH in.")
         if not uitvoerder.strip():
             fouten.append("Vul de uitvoerder in (die geldt als paraaf).")
-        onaf = 0
-        if klaar != "Helemaal klaar":
-            onaf = int(niet_klaar) or int(aantal)
-            if onaf > aantal:
-                fouten.append("'Waarvan nog niet klaar' is meer dan het aantal flessen.")
-            if not mist:
-                fouten.append("Kies wat er nog mist.")
+        onaf = int(niet_klaar)
+        if onaf > aantal:
+            fouten.append("'Aantal nog niet klaar' is meer dan het aantal flessen.")
+        if onaf and not mist:
+            fouten.append("Kies wat er nog mist.")
+        if mist and not onaf:
+            fouten.append("Je koos wat er mist: vul ook in hoeveel flessen nog niet klaar zijn.")
         if fouten:
             for f in fouten:
                 st.error(f)
@@ -1075,7 +1074,7 @@ def pagina_marges():
 
     st.subheader("Per klant")
     kost = dict(zip(producten["sku"], producten["kostprijs"].astype(float)))
-    pk = FLESSEN[(FLESSEN["datum"] >= vanaf) & FLESSEN["kanaal"].isin(["retailer", "groothandel"])].copy()
+    pk = FLESSEN[(FLESSEN["datum"] >= vanaf) & FLESSEN["kanaal"].isin(["retailer", "groothandel", "zakelijk"])].copy()
     if not pk.empty:
         pk["kost"] = pk["sku"].map(kost) * pk["aantal"]
         pk = pk.groupby(["klant", "kanaal"], as_index=False).agg(
@@ -1455,11 +1454,11 @@ def pagina_instellingen():
         st.rerun()
 
     st.subheader("Kanalen")
-    st.caption("Moneybird-klanten zijn standaard 'retailer'. Zet hier groothandels en overige klanten. "
+    st.caption("Moneybird-klanten zijn standaard 'retailer'. Zet hier groothandels, zakelijke klanten (geen winkel, bv. relatiegeschenken) en overige klanten. "
                "Een deel van de naam is genoeg ('Groothandel' matcht 'Groothandel B.V.').")
     k = st.data_editor(kanalen, hide_index=True, num_rows="dynamic", use_container_width=True, column_config={
         "contact_naam": "Klantnaam (of deel ervan)",
-        "kanaal": st.column_config.SelectboxColumn("Kanaal", options=["retailer", "groothandel", "overig"], required=True)})
+        "kanaal": st.column_config.SelectboxColumn("Kanaal", options=["retailer", "groothandel", "zakelijk", "overig"], required=True)})
     if st.button("Kanalen opslaan"):
         oud = set(kanalen["contact_naam"])
         nieuw = {r.contact_naam for r in k.itertuples() if r.contact_naam}
@@ -1509,7 +1508,7 @@ def pagina_instellingen():
     tg = pd.DataFrame(INST.get("targets") or [], columns=["kanaal", "maatstaf", "periode", "doel"])
     tg_bew = st.data_editor(tg, hide_index=True, num_rows="dynamic", use_container_width=True, key="targets_editor",
                             column_config={
-                                "kanaal": st.column_config.SelectboxColumn("Kanaal", options=["alle", *logica.KANALEN[:3]],
+                                "kanaal": st.column_config.SelectboxColumn("Kanaal", options=["alle", *logica.KANALEN[:4]],
                                                                            required=True, default="alle"),
                                 "maatstaf": st.column_config.SelectboxColumn("Wat", options=logica.MAATSTAVEN, required=True),
                                 "periode": st.column_config.SelectboxColumn("Per", options=logica.PERIODES, required=True,
