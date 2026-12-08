@@ -194,7 +194,7 @@ with st.sidebar:
     if st.button("↻ Verkopen opnieuw ophalen", use_container_width=True):
         haal_verkopen.clear()
 
-ruw, MELDINGEN = haal_verkopen(DEMO, st.session_state.get("db_versie", 0), bool(INST.get("concepten_meetellen", True)))
+ruw, MELDINGEN = haal_verkopen(DEMO, st.session_state.get("db_versie", 0), bool(INST.get("concepten_meetellen", False)))
 with st.sidebar:
     for m in MELDINGEN:
         st.caption(m)
@@ -1532,7 +1532,7 @@ def pagina_instellingen():
                                                 "haalt de cockpit uit de Shopify-export en trekt hij ervan af. "
                                                 "Afhaalorders tellen niet mee.")
     ph_max = c[3].number_input("Max. pH", value=PH_MAX, step=0.1)
-    concepten = st.toggle("Conceptfacturen uit Moneybird meetellen", value=bool(INST.get("concepten_meetellen", True)),
+    concepten = st.toggle("Conceptfacturen uit Moneybird meetellen", value=bool(INST.get("concepten_meetellen", False)),
                           help="Aan: een order telt mee (voorraad en sales) zodra je de conceptfactuur maakt.")
     if st.button("Kosten opslaan"):
         for sleutel, waarde in [("shopify_fee_pct", fee_pct), ("shopify_fee_vast", fee_vast),
