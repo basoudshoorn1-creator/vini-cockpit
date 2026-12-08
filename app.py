@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import io
-from datetime import date, timedelta
+import zipfile
+from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
 
 import pandas as pd
@@ -69,7 +70,7 @@ producten["zoekwoorden"] = producten["zoekwoorden"].map(lambda z: [w.lower() for
 NAAM = dict(zip(producten["sku"], producten["naam"]))
 SKU_KLEUR = {NAAM[s]: k for s, k in zip(producten["sku"], producten["kleur"])}
 batches = T["batches"]
-for kol in ["tht", "ph", "liters", "uitvoerder", "corrigerende_maatregel", "notitie"]:
+for kol in ["tht", "ph", "uitvoerder", "corrigerende_maatregel", "notitie", "historie", "vastgelegd_op", "ph_foto"]:
     if kol not in batches:
         batches[kol] = None
 mutaties = T["voorraad_mutaties"]
@@ -97,7 +98,7 @@ for _kol in ["besteld_aantal", "besteld_op"]:
 if "verbruik" not in MATERIALEN:
     MATERIALEN["verbruik"] = "productie"
 MATERIALEN["verbruik"] = MATERIALEN["verbruik"].fillna("productie")
-REDENEN = ["Sticker voorkant", "Etiket achterkant", "Dop", "Sluitzegel", "THT-stempel", "Batchcode", "Verpakking", "Anders"]
+REDENEN = ["Sticker voorkant", "Etiket achterkant", "Dop", "Olie", "Sluitzegel", "THT-stempel", "Batchcode", "Verpakking", "Anders"]
 
 
 def onaf_per_sku() -> pd.Series:
@@ -363,78 +364,143 @@ def pagina_overzicht():
     st.caption("Lopende maand is nog niet compleet. Webshop loopt tot je laatste Shopify-export.")
 
 
+SKU_WISSEL = ["n.v.t. (zelfde smaak als vorige run)", "Ja, protocol A uitgevoerd", "Nee"]
+CORRIGEERBAAR = {  # veld: (label, soort)
+    "aantal": ("Aantal flessen", "getal"), "tht": ("THT", "datum"), "productiedatum": ("Productiedatum", "datum"),
+    "ph": ("pH-waarde", "ph"), "uitvoerder": ("Uitvoerder", "tekst"), "grondstoffen": ("Grondstoffen & lotnummers", "tekst"),
+    "corrigerende_maatregel": ("Corrigerende maatregel", "tekst"), "notitie": ("Notitie", "tekst"),
+    "ph_meter_gekalibreerd": ("pH-meter gekalibreerd", "janee"), "machine_gereinigd": ("Gereinigd vóór productie", "janee"),
+    "reiniging_na": ("Gereinigd na productie", "janee"), "sku_wissel": ("SKU-wissel (protocol A)", "wissel"),
+    "flessen_geinspecteerd": ("Flessen geïnspecteerd", "janee"), "afdichting_getest": ("Afdichting getest", "janee"),
+    "label_correct": ("Label correct", "janee"), "allergenen_vermeld": ("Allergenen vermeld", "janee"),
+}
+
+
+def _historie(rij) -> list:
+    h = rij.get("historie") if hasattr(rij, "get") else None
+    return list(h) if isinstance(h, list) else []
+
+
+def _nu() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+
+def _foto_opslaan(code: str, bestand) -> str:
+    ext = (bestand.name.rsplit(".", 1)[-1] if "." in bestand.name else "jpg").lower()
+    pad = f"{code.replace(' ', '-').lower()}/{datetime.now():%Y%m%d-%H%M%S}.{ext}"
+    db.bewaar_foto(pad, bestand.getvalue(), bestand.type or "image/jpeg")
+    return pad
+
+
 def pagina_productie():
     st.title("Productie & batchlog")
-    st.caption("Elke productierun hier invoeren. Dit is meteen je HACCP-batchlog (minimaal 2 jaar bewaren).")
+    st.caption("Een batch = één bottelrun. Mise en place is geen batch: pas bij het bottelen log je hem hier, en dan "
+               "staat hij meteen in de voorraad. Na opslaan staat de registratie vast (met datum en naam). Wijzigen "
+               "kan daarna alleen via een correctie met reden, die zichtbaar blijft. Zo is de log bruikbaar voor de NVWA "
+               "(2 jaar bewaren).")
 
+    volgende = {s_: logica.romeins(logica.hoogste_batchnummer(batches.loc[batches["sku"] == s_, "code"]) + 1)
+                for s_ in producten["sku"]}
     with st.form("nieuwe_batch", clear_on_submit=True):
-        st.subheader("Nieuwe batch")
+        st.subheader("Nieuwe batch (bottelen)")
         c = st.columns(4)
         sku = c[0].selectbox("Smaak", producten["sku"], format_func=NAAM.get)
-        volgende = {s_: logica.romeins(logica.hoogste_batchnummer(batches.loc[batches["sku"] == s_, "code"]) + 1)
-                    for s_ in producten["sku"]}
         nummer = c[1].text_input("Batchnummer (zoals op de fles)", placeholder="leeg = volgende van deze smaak",
                                  help="Romeins: I, II, III, IV, … Elke smaak heeft zijn eigen nummering. Volgende: "
                                       + ", ".join(f"{NAAM[k]} {v}" for k, v in volgende.items()))
-        productiedatum = c[2].date_input("Productiedatum", value=date.today(), format="DD-MM-YYYY")
-        tht = c[3].date_input("THT", value=date.today() + timedelta(days=270), format="DD-MM-YYYY")
+        productiedatum = c[2].date_input("Botteldatum", value=date.today(), format="DD-MM-YYYY")
+        tht = c[3].date_input("THT", value=None, format="DD-MM-YYYY",
+                              help="Leeg = 12 maanden na botteldatum (productspecificatie).")
         c = st.columns(4)
-        aantal = c[0].number_input("Aantal flessen", min_value=0, step=1, value=0)
-        liters = c[1].number_input("Hoeveelheid (L)", min_value=0.0, step=0.5, value=0.0)
-        ph = c[2].number_input(f"pH-waarde (CCP 1, max {PH_MAX})", min_value=0.0, max_value=14.0, step=0.01, value=0.0, format="%.2f")
-        uitvoerder = c[3].text_input("Uitvoerder")
-        st.markdown("**Controles (CCP 2–5)**")
-        c = st.columns(5)
-        gereinigd = c[0].checkbox("Machine gereinigd")
-        geinspecteerd = c[1].checkbox("Flessen geïnspecteerd")
-        afdichting = c[2].checkbox("Afdichting getest")
-        label = c[3].checkbox("Label correct")
-        allergenen = c[4].checkbox("Allergenen vermeld")
+        aantal = c[0].number_input("Aantal flessen gebotteld", min_value=0, step=1, value=0)
+        ph = c[1].number_input(f"pH-waarde (CCP 1, max {PH_MAX})", min_value=0.0, max_value=14.0, step=0.01,
+                               value=0.0, format="%.2f")
+        kalibratie = c[2].checkbox("pH-meter vandaag gekalibreerd", help="CCP 1: meten met een gekalibreerde meter.")
+        uitvoerder = c[3].text_input("Uitvoerder (geldt als paraaf)")
+        foto = st.file_uploader("Foto van de pH-meter (bewijs)", type=["jpg", "jpeg", "png", "heic", "webp"],
+                                help="Op je telefoon kun je direct een foto maken.")
+
+        st.markdown("**Hygiëne en controles (CCP 2–5)**")
+        c = st.columns(3)
+        gereinigd = c[0].checkbox("Machine gereinigd vóór productie")
+        reiniging_na = c[1].checkbox("Machine gereinigd na productie")
+        sku_wissel = c[2].selectbox("Andere smaak dan vorige run? (CCP 5)", SKU_WISSEL)
+        c = st.columns(4)
+        geinspecteerd = c[0].checkbox("Flessen geïnspecteerd")
+        afdichting = c[1].checkbox("Afdichting getest")
+        label = c[2].checkbox("Label correct")
+        allergenen = c[3].checkbox("Allergenen vermeld")
+        grondstoffen = st.text_area("Grondstoffen & lotnummers (traceerbaarheid)", height=80,
+                                    placeholder="bijv. olijfolie – leverancier X – lot 2411A; azijn – lot …")
         maatregel = st.text_input("Corrigerende maatregel (indien nodig)")
-        mist = st.multiselect("Nog niet helemaal klaar? Wat mist er nog", REDENEN,
-                              help="De flessen komen dan als 'bijna klaar' in de voorraad. Ontbreekt de dop, "
-                                   "dan hoeft afdichting nog niet afgevinkt; ontbreekt een etiket, dan label en "
-                                   "allergenen nog niet.")
-        opslaan = st.form_submit_button("Batch opslaan", type="primary")
+
+        st.markdown("**Klaar voor verkoop?**")
+        c = st.columns([2, 1, 3])
+        klaar = c[0].radio("Status flessen", ["Helemaal klaar", "Nog niet helemaal klaar"], horizontal=False)
+        niet_klaar = c[1].number_input("Waarvan nog niet klaar", min_value=0, step=1, value=0,
+                                       help="Leeg/0 bij 'nog niet helemaal klaar' = alle flessen.")
+        mist = c[2].multiselect("Wat mist er nog", REDENEN,
+                                help="Ontbreekt de dop, dan hoeft afdichting nog niet afgevinkt; ontbreekt een etiket, "
+                                     "dan label en allergenen nog niet.")
+        opslaan = st.form_submit_button("Batch vastleggen", type="primary")
 
     if opslaan:
         fouten = []
-        code = logica.batchcode(NAAM[sku], nummer.strip() or volgende[sku])
-        if not code.strip():
-            fouten.append("Vul een batchcode in.")
-        elif code.strip() in set(batches["code"]):
+        code = logica.batchcode(NAAM[sku], nummer.strip().upper() or volgende[sku]).strip()
+        if code in set(batches["code"]):
             fouten.append(f"Batchcode {code} bestaat al.")
         if aantal <= 0:
             fouten.append("Vul het aantal flessen in.")
         if ph <= 0:
             fouten.append("Vul de gemeten pH in.")
+        if not uitvoerder.strip():
+            fouten.append("Vul de uitvoerder in (die geldt als paraaf).")
+        onaf = 0
+        if klaar != "Helemaal klaar":
+            onaf = int(niet_klaar) or int(aantal)
+            if onaf > aantal:
+                fouten.append("'Waarvan nog niet klaar' is meer dan het aantal flessen.")
+            if not mist:
+                fouten.append("Kies wat er nog mist.")
         if fouten:
             for f in fouten:
                 st.error(f)
         else:
-            etiket_mist = bool({"Sticker voorkant", "Etiket achterkant"} & set(mist))
-            checks_ok = all([gereinigd, geinspecteerd, afdichting or "Dop" in mist,
-                             label or etiket_mist, allergenen or etiket_mist])
+            etiket_mist = onaf > 0 and bool({"Sticker voorkant", "Etiket achterkant"} & set(mist))
+            dop_mist = onaf > 0 and "Dop" in mist
+            checks_ok = all([kalibratie, gereinigd, geinspecteerd, afdichting or dop_mist,
+                             label or etiket_mist, allergenen or etiket_mist, sku_wissel != "Nee"])
             status = "vrijgegeven" if ph <= PH_MAX and checks_ok else "quarantaine"
+            fotopad = None
+            if foto is not None:
+                try:
+                    fotopad = _foto_opslaan(code, foto)
+                except Exception as e:
+                    st.warning(f"Foto uploaden lukte niet ({e}). De batch wordt wel opgeslagen; voeg de foto later toe.")
             db.voeg_toe("batches", {
-                "code": code.strip(), "sku": sku, "productiedatum": productiedatum, "tht": tht,
-                "aantal": int(aantal), "liters": liters or None, "ph": ph,
-                "machine_gereinigd": gereinigd, "flessen_geinspecteerd": geinspecteerd,
-                "afdichting_getest": afdichting, "label_correct": label, "allergenen_vermeld": allergenen,
-                "corrigerende_maatregel": maatregel or None, "uitvoerder": uitvoerder or None,
+                "code": code, "sku": sku, "productiedatum": productiedatum,
+                "tht": tht or (pd.Timestamp(productiedatum) + pd.DateOffset(months=12)).date(),
+                "aantal": int(aantal), "ph": ph, "ph_meter_gekalibreerd": kalibratie, "ph_foto": fotopad,
+                "machine_gereinigd": gereinigd, "reiniging_na": reiniging_na, "sku_wissel": sku_wissel,
+                "flessen_geinspecteerd": geinspecteerd, "afdichting_getest": afdichting, "label_correct": label,
+                "allergenen_vermeld": allergenen, "grondstoffen": grondstoffen.strip() or None,
+                "corrigerende_maatregel": maatregel or None, "uitvoerder": uitvoerder.strip(),
                 "status": status, "is_beginvoorraad": False,
+                "vastgelegd_op": _nu(), "vastgelegd_door": uitvoerder.strip(), "historie": [],
             })
-            if mist:
-                db.voeg_toe("afwerking", {"datum": date.today(), "sku": sku, "batch_code": code.strip(),
-                                          "aantal": int(aantal), "redenen": mist, "afgerond": False})
+            if onaf:
+                db.voeg_toe("afwerking", {"datum": productiedatum, "sku": sku, "batch_code": code,
+                                          "aantal": onaf, "redenen": mist, "afgerond": False})
             ververs()
             if status == "quarantaine":
-                reden = f"pH {ph} > {PH_MAX}" if ph > PH_MAX else "niet alle controles afgevinkt"
-                st.session_state["flash"] = ("warning", f"Batch {code} opgeslagen in **quarantaine** ({reden}). "
-                                                        "Telt niet mee als voorraad tot je hem vrijgeeft.")
+                redenen = ([f"pH {ph} > {PH_MAX}"] if ph > PH_MAX else []) + (
+                    ["niet alle controles afgevinkt"] if not checks_ok else [])
+                st.session_state["flash"] = ("warning", f"Batch {code} vastgelegd in **quarantaine** "
+                                                        f"({', '.join(redenen)}). Telt niet mee als voorraad tot je hem vrijgeeft.")
             else:
-                st.session_state["flash"] = ("success", f"Batch {code} opgeslagen: {aantal} flessen {NAAM[sku]} erbij"
-                                                        + (f" (bijna klaar, mist: {', '.join(mist).lower()})." if mist else "."))
+                st.session_state["flash"] = ("success", f"Batch {code} vastgelegd: {aantal} flessen {NAAM[sku]} erbij"
+                                                        + (f", waarvan {onaf} bijna klaar." if onaf else ".")
+                                                        + ("" if fotopad else " Nog geen pH-foto: voeg die toe in de batchlog."))
             st.rerun()
 
     if "flash" in st.session_state:
@@ -442,44 +508,158 @@ def pagina_productie():
         getattr(st, soort)(tekst)
 
     st.subheader("Batchlog")
-    log = B[~B["is_beginvoorraad"]].copy()
+    log = B[~B["is_beginvoorraad"].astype(bool)].copy()
     if log.empty:
-        st.info("Nog geen batches ingevoerd.")
+        st.info("Nog geen gebottelde batches vastgelegd. De voorraad van vóór de cockpit staat bij Voorraad (telling).")
         return
+    for kol in ["vastgelegd_op", "vastgelegd_door", "ph_foto", "historie", "grondstoffen", "reiniging_na",
+                "sku_wissel", "ph_meter_gekalibreerd"]:
+        if kol not in log:
+            log[kol] = None
     log["smaak"] = log["sku"].map(NAAM)
-    log = log.sort_values("productiedatum", ascending=False)
-    toon = log[["code", "smaak", "productiedatum", "tht", "aantal", "resterend", "ph", "status", "uitvoerder"]]
-    st.dataframe(toon, hide_index=True, use_container_width=True, column_config={
-        "code": "Batch", "smaak": "Smaak", "productiedatum": "Geproduceerd", "tht": "THT",
-        "aantal": "Geproduceerd (fl)", "resterend": st.column_config.NumberColumn("Nog op voorraad", format="%d"),
-        "ph": st.column_config.NumberColumn("pH", format="%.2f"), "status": "Status", "uitvoerder": "Uitvoerder",
-    })
+    log = log.sort_values(["productiedatum", "code"], ascending=False)
+    log["slot"] = pd.to_datetime(log["vastgelegd_op"], errors="coerce", utc=True).dt.tz_convert("Europe/Amsterdam") \
+        .dt.strftime("🔒 %d-%m-%Y %H:%M").fillna("—")
+    log["foto"] = log["ph_foto"].map(lambda p: "📷" if isinstance(p, str) and p else "—")
+    log["corr"] = log["historie"].map(lambda h: len(h) if isinstance(h, list) else 0)
+    st.dataframe(log[["code", "smaak", "productiedatum", "tht", "aantal", "resterend", "ph", "foto", "status",
+                      "uitvoerder", "slot", "corr"]],
+                 hide_index=True, use_container_width=True, column_config={
+                     "code": "Batch", "smaak": "Smaak", "productiedatum": "Gebotteld", "tht": "THT",
+                     "aantal": "Gebotteld (fl)", "resterend": st.column_config.NumberColumn("Nog op voorraad", format="%d"),
+                     "ph": st.column_config.NumberColumn("pH", format="%.2f"), "foto": "pH-foto",
+                     "status": "Status", "uitvoerder": "Uitvoerder", "slot": "Vastgelegd",
+                     "corr": st.column_config.NumberColumn("Correcties", format="%d")})
 
-    c = st.columns([2, 2, 3])
-    keuze = c[0].selectbox("Status wijzigen van batch", log["code"])
-    nieuwe = c[1].selectbox("Nieuwe status", ["vrijgegeven", "quarantaine", "vernietigd"])
-    c[2].write("")
-    c[2].write("")
-    if c[2].button("Status opslaan"):
-        rij = log[log["code"] == keuze].iloc[0]
-        db.wijzig("batches", int(rij["id"]), {"status": nieuwe})
-        ververs()
-        st.rerun()
+    keuze = st.selectbox("Batch bekijken of corrigeren", log["code"])
+    rij = batches[batches["code"] == keuze].iloc[0]
+    hist = _historie(rij)
+
+    def janee(v):
+        return "✓" if v is True else ("✗" if v is False else "—")
+
+    c = st.columns([3, 2])
+    with c[0]:
+        st.markdown(
+            f"**{keuze}** · gebotteld {pd.to_datetime(rij['productiedatum']):%d-%m-%Y} · THT "
+            f"{pd.to_datetime(rij['tht']):%d-%m-%Y} · {int(rij['aantal'])} flessen · status **{rij['status']}**\n\n"
+            f"pH **{rij['ph']}** (meter gekalibreerd {janee(rij.get('ph_meter_gekalibreerd'))}) · "
+            f"gereinigd vóór {janee(rij.get('machine_gereinigd'))} / na {janee(rij.get('reiniging_na'))} · "
+            f"SKU-wissel: {rij.get('sku_wissel') or '—'}\n\n"
+            f"Flessen {janee(rij.get('flessen_geinspecteerd'))} · afdichting {janee(rij.get('afdichting_getest'))} · "
+            f"label {janee(rij.get('label_correct'))} · allergenen {janee(rij.get('allergenen_vermeld'))}\n\n"
+            f"Grondstoffen: {rij.get('grondstoffen') or '—'}\n\n"
+            f"Corrigerende maatregel: {rij.get('corrigerende_maatregel') or '—'} · Uitvoerder: {rij.get('uitvoerder') or '—'}")
+        if pd.notna(rij.get("vastgelegd_op")):
+            st.caption(f"🔒 Vastgelegd op {pd.to_datetime(rij['vastgelegd_op']).tz_convert('Europe/Amsterdam'):%d-%m-%Y %H:%M} "
+                       f"door {rij.get('vastgelegd_door') or '—'}. Elke wijziging wordt daarnaast automatisch in de "
+                       "database-audittrail bewaard.")
+        if hist:
+            st.markdown("**Correcties**")
+            st.dataframe(pd.DataFrame(hist).rename(columns={"tijd": "Wanneer", "door": "Door", "veld": "Veld",
+                                                            "oud": "Was", "nieuw": "Werd", "reden": "Reden"}),
+                         hide_index=True, use_container_width=True)
+    with c[1]:
+        pad = rij.get("ph_foto")
+        if isinstance(pad, str) and pad:
+            inhoud = db.lees_foto(pad)
+            if inhoud:
+                st.image(inhoud, caption="pH-meting", use_container_width=True)
+            else:
+                st.warning("Foto niet gevonden in de opslag.")
+        else:
+            st.info("Nog geen pH-foto bij deze batch.")
+            with st.form(f"foto_{keuze}", clear_on_submit=True):
+                nf = st.file_uploader("pH-foto toevoegen", type=["jpg", "jpeg", "png", "heic", "webp"])
+                door = st.text_input("Door")
+                if st.form_submit_button("Foto toevoegen") and nf is not None:
+                    if not door.strip():
+                        st.error("Vul in wie de foto toevoegt.")
+                    else:
+                        p = _foto_opslaan(keuze, nf)
+                        db.wijzig("batches", int(rij["id"]), {"ph_foto": p, "historie": hist + [{
+                            "tijd": _nu(), "door": door.strip(), "veld": "ph_foto", "oud": None, "nieuw": p,
+                            "reden": "pH-foto achteraf toegevoegd"}]})
+                        ververs()
+                        st.rerun()
+
+    with st.expander("✏️ Correctie of statuswijziging vastleggen"):
+        st.caption("De oorspronkelijke waarde blijft zichtbaar in de correctiehistorie.")
+        c = st.columns(3)
+        opties = ["status"] + list(CORRIGEERBAAR)
+        veld = c[0].selectbox("Wat wijzig je", opties,
+                              format_func=lambda v: "Status" if v == "status" else CORRIGEERBAAR[v][0], key="corr_veld")
+        soort = "status" if veld == "status" else CORRIGEERBAAR[veld][1]
+        oud = rij.get(veld)
+        if soort == "status":
+            nieuw = c[1].selectbox("Nieuwe status", ["vrijgegeven", "quarantaine", "vernietigd"], key="corr_w")
+        elif soort == "getal":
+            nieuw = int(c[1].number_input("Nieuwe waarde", min_value=0, step=1, value=int(oud or 0), key="corr_w"))
+        elif soort == "ph":
+            nieuw = float(c[1].number_input("Nieuwe waarde", min_value=0.0, max_value=14.0, step=0.01,
+                                            value=float(oud or 0), format="%.2f", key="corr_w"))
+        elif soort == "datum":
+            nieuw = c[1].date_input("Nieuwe datum", value=pd.to_datetime(oud).date() if pd.notna(oud) else date.today(),
+                                    format="DD-MM-YYYY", key="corr_w")
+        elif soort == "janee":
+            nieuw = c[1].radio("Nieuwe waarde", [True, False], format_func=lambda v: "Ja" if v else "Nee",
+                               horizontal=True, key="corr_w")
+        elif soort == "wissel":
+            nieuw = c[1].selectbox("Nieuwe waarde", SKU_WISSEL, key="corr_w")
+        else:
+            nieuw = c[1].text_input("Nieuwe waarde", value="" if oud is None or pd.isna(oud) else str(oud), key="corr_w")
+        door = c[2].text_input("Door", key="corr_door")
+        reden = st.text_input("Reden van de wijziging", key="corr_reden",
+                              placeholder="bijv. tikfout aantal, batch vrijgegeven na hermeting pH 3,6")
+        if st.button("Wijziging vastleggen", type="primary"):
+            if not reden.strip() or not door.strip():
+                st.error("Vul in wie het wijzigt en waarom.")
+            else:
+                def _txt(v):
+                    if v is None or (not isinstance(v, (list, dict)) and pd.isna(v)):
+                        return None
+                    return v.isoformat() if isinstance(v, date) else v
+                db.wijzig("batches", int(rij["id"]), {veld: nieuw, "historie": hist + [{
+                    "tijd": _nu(), "door": door.strip(), "veld": veld, "oud": _txt(oud), "nieuw": _txt(nieuw),
+                    "reden": reden.strip()}]})
+                ververs()
+                st.session_state["flash"] = ("success", f"Wijziging op {keuze} vastgelegd.")
+                st.rerun()
 
     # Export in de vorm van het HACCP-batchlog
     export = pd.DataFrame({
-        "Batch #": log["code"], "Datum": log["productiedatum"], "SKU": log["sku"], "Smaak": log["smaak"],
-        "Aantal flessen": log["aantal"], "Hoeveelheid (L)": log["liters"], "THT": log["tht"],
-        "Machine gereinigd?": log.get("machine_gereinigd"), "pH-waarde": log["ph"],
-        f"pH ≤ {PH_MAX}?": log["ph"].map(lambda v: "✓" if pd.notna(v) and v <= PH_MAX else "✗"),
+        "Batch #": log["code"], "Botteldatum": log["productiedatum"], "SKU": log["sku"], "Smaak": log["smaak"],
+        "Aantal flessen": log["aantal"], "THT": log["tht"],
+        "Gereinigd vóór?": log.get("machine_gereinigd"), "Gereinigd na?": log["reiniging_na"],
+        "SKU-wissel (protocol A)": log["sku_wissel"], "pH-meter gekalibreerd?": log["ph_meter_gekalibreerd"],
+        "pH-waarde": log["ph"], f"pH ≤ {PH_MAX}?": log["ph"].map(lambda v: "✓" if pd.notna(v) and v <= PH_MAX else "✗"),
+        "pH-foto": log["ph_foto"].map(lambda p: "ja" if isinstance(p, str) and p else "nee"),
         "Flessen geïnspecteerd?": log.get("flessen_geinspecteerd"), "Afdichting getest?": log.get("afdichting_getest"),
         "Label correct?": log.get("label_correct"), "Allergenen vermeld?": log.get("allergenen_vermeld"),
-        "Corrigerende maatregel": log["corrigerende_maatregel"], "Uitvoerder": log["uitvoerder"], "Status": log["status"],
+        "Grondstoffen & lotnummers": log["grondstoffen"],
+        "Corrigerende maatregel": log["corrigerende_maatregel"], "Uitvoerder / paraaf": log["uitvoerder"],
+        "Status": log["status"], "Vastgelegd op": log["slot"].str.replace("🔒 ", ""),
+        "Aantal correcties": log["corr"],
     }).replace({True: "✓", False: "✗"})
+    correcties = pd.DataFrame([{"Batch #": r.code, **h} for r in log.itertuples()
+                               for h in (r.historie if isinstance(r.historie, list) else [])],
+                              columns=["Batch #", "tijd", "door", "veld", "oud", "nieuw", "reden"])
     buf = io.BytesIO()
-    export.to_excel(buf, index=False, sheet_name="Batch Log")
-    st.download_button("⬇️ Batchlog als Excel (voor NVWA/Eurofins)", buf.getvalue(),
-                       file_name=f"vini-batchlog-{date.today().isoformat()}.xlsx")
+    with pd.ExcelWriter(buf) as xl:
+        export.to_excel(xl, index=False, sheet_name="Batch Log")
+        correcties.to_excel(xl, index=False, sheet_name="Correcties")
+    c = st.columns(2)
+    c[0].download_button("⬇️ Batchlog als Excel (voor NVWA/Eurofins)", buf.getvalue(),
+                         file_name=f"vini-batchlog-{date.today().isoformat()}.xlsx")
+    met_foto = log[log["foto"] == "📷"]
+    if not met_foto.empty and c[1].button(f"📷 pH-foto's ophalen als ZIP ({len(met_foto)})"):
+        zbuf = io.BytesIO()
+        with zipfile.ZipFile(zbuf, "w") as z:
+            for r in met_foto.itertuples():
+                inhoud = db.lees_foto(r.ph_foto)
+                if inhoud:
+                    z.writestr(f"{r.code.replace(' ', '-')}_{r.ph_foto.rsplit('/', 1)[-1]}", inhoud)
+        st.download_button("⬇️ Download ZIP", zbuf.getvalue(), file_name=f"vini-ph-fotos-{date.today().isoformat()}.zip")
 
 
 def pagina_voorraad():
@@ -490,77 +670,71 @@ def pagina_voorraad():
         soort, tekst = st.session_state.pop("flash")
         getattr(st, soort)(tekst)
 
-    per_batch = B[B["status"] != "vernietigd"].copy()
-    per_batch["smaak"] = per_batch["sku"].map(NAAM)
-    per_batch = per_batch[(per_batch["resterend"] != 0) | (per_batch["status"] == "quarantaine") | per_batch["is_beginvoorraad"]]
-    per_batch["tht"] = pd.to_datetime(per_batch["tht"], errors="coerce").dt.date
-    per_batch = per_batch.sort_values(["smaak", "productiedatum"])
-    st.caption("Batchcode, THT en aantal kun je hier direct aanpassen (dubbelklik op een cel) en daarna opslaan.")
-    bewerkt = st.data_editor(
-        per_batch[["id", "smaak", "code", "productiedatum", "tht", "aantal", "resterend", "status"]],
-        hide_index=True, use_container_width=True, key="batch_editor",
-        disabled=["id", "smaak", "productiedatum", "resterend", "status"],
-        column_config={
-            "id": None, "smaak": "Smaak", "code": "Batch", "productiedatum": "Geproduceerd",
-            "tht": st.column_config.DateColumn("THT", format="DD-MM-YYYY"),
-            "aantal": st.column_config.NumberColumn("Start (flessen)", min_value=0, step=1, format="%d"),
-            "resterend": st.column_config.NumberColumn("Op voorraad", format="%d"), "status": "Status"})
-    if st.button("Wijzigingen opslaan", key="batch_opslaan"):
-        oud = per_batch.set_index("id")
-        fout = None
-        codes = list(bewerkt["code"].str.strip())
-        if any(not c for c in codes) or len(set(codes)) != len(codes) or \
-                set(codes) & (set(batches["code"]) - set(oud["code"])):
-            fout = "Elke batch moet een unieke, niet-lege code hebben."
-        if fout:
-            st.error(fout)
-        else:
-            for r in bewerkt.itertuples():
-                o = oud.loc[r.id]
-                velden = {}
-                if r.code.strip() != o["code"]:
-                    velden["code"] = r.code.strip()
-                tht_nieuw = r.tht if pd.notna(r.tht) else None
-                tht_oud = o["tht"] if pd.notna(o["tht"]) else None
-                if tht_nieuw != tht_oud:
-                    velden["tht"] = tht_nieuw
-                if int(r.aantal) != int(o["aantal"]):
-                    velden["aantal"] = int(r.aantal)
-                if velden:
-                    db.wijzig("batches", int(r.id), velden)
-            ververs()
-            st.rerun()
+    onaf_batch = OPEN_AFWERKING.groupby("batch_code")["aantal"].sum() if not OPEN_AFWERKING.empty else pd.Series(dtype=float)
+    per_batch = B[(B["status"] != "vernietigd") & ((B["resterend"] > 0) | (B["status"] == "quarantaine"))].copy()
+    if per_batch.empty:
+        st.info("Nog geen voorraad. Begin met de voorraadtelling hieronder.")
+    else:
+        per_batch["smaak"] = per_batch["sku"].map(NAAM)
+        per_batch["soort"] = per_batch["is_beginvoorraad"].map({True: "telling", False: "productie"})
+        per_batch["tht"] = pd.to_datetime(per_batch["tht"], errors="coerce").dt.date
+        per_batch["bijna"] = per_batch["code"].map(onaf_batch).fillna(0).clip(upper=per_batch["resterend"])
+        per_batch["klaar"] = per_batch["resterend"] - per_batch["bijna"]
+        st.dataframe(per_batch.sort_values(["smaak", "productiedatum", "code"])[
+                         ["smaak", "code", "soort", "tht", "klaar", "bijna", "resterend", "status"]],
+                     hide_index=True, use_container_width=True, column_config={
+                         "smaak": "Smaak", "code": "Batch", "soort": "Bron",
+                         "tht": st.column_config.DateColumn("THT", format="DD-MM-YYYY"),
+                         "klaar": st.column_config.NumberColumn("Klaar", format="%d"),
+                         "bijna": st.column_config.NumberColumn("Bijna klaar", format="%d"),
+                         "resterend": st.column_config.NumberColumn("Totaal op voorraad", format="%d"),
+                         "status": "Status"})
+        st.caption("Aanpassen gaat via de voorraadtelling hieronder (startpunt) of via Productie & batchlog (nieuwe batches, "
+                   "correcties). Zo blijft elke wijziging herleidbaar.")
 
-    with st.expander("📋 Voorraadtelling per batch", expanded=not batches["code"].map(
-            lambda c: bool(logica.uit_romeins(str(c).split()[-1]))).any()):
-        st.caption("Tel alle smaken op dezelfde dag en vul per smaak in hoeveel flessen je van elke batch hebt, "
-                   "inclusief 'bijna klaar'. Dit vervangt de beginvoorraad, en de cockpit telt verkopen vanaf de teldatum.")
+    geteld = batches[batches["is_beginvoorraad"].astype(bool) & (batches["aantal"] > 0)]
+    with st.expander("📋 Voorraadtelling (startpunt)", expanded=geteld.empty):
+        st.caption("Vul per batch in hoeveel flessen klaar zijn en hoeveel bijna klaar, en wat er nog mist. "
+                   "Dit vervangt de vorige telling. De telling is de stand **aan het eind van de teldag**: "
+                   "verkopen en facturen van die dag zelf tellen niet meer mee, alleen wat daarna komt.")
         teldatum = st.date_input("Teldatum", date.today(), format="DD-MM-YYYY", key="teldatum")
-        bestaand = batches[batches["is_beginvoorraad"].astype(bool) & (batches["aantal"] > 0)
-                           & batches["code"].map(lambda c: bool(logica.uit_romeins(str(c).split()[-1])))]
-        if bestaand.empty:
-            rijen = pd.DataFrame({"smaak": list(producten["naam"]), "batch": "", "tht": None, "aantal": 0})
+        if geteld.empty:
+            rijen = pd.DataFrame({"smaak": list(producten["naam"]), "batch": None, "tht": None, "klaar": 0,
+                                  "bijna_klaar": 0, "mist": [[] for _ in range(len(producten))]})
         else:
-            rijen = pd.DataFrame({"smaak": bestaand["sku"].map(NAAM), "batch": bestaand["code"].str.split().str[-1],
-                                  "tht": pd.to_datetime(bestaand["tht"]).dt.date, "aantal": bestaand["aantal"]})
+            open_per = OPEN_AFWERKING.groupby("batch_code") if not OPEN_AFWERKING.empty else None
+            def _mist(code):
+                if open_per is None or code not in open_per.groups:
+                    return []
+                return list(dict.fromkeys(x for lijst in open_per.get_group(code)["redenen"] for x in (lijst or [])))
+            rijen = pd.DataFrame({
+                "smaak": geteld["sku"].map(NAAM), "batch": geteld["code"].str.split().str[-1].map(lambda x: x if logica.uit_romeins(x) else None),
+                "tht": pd.to_datetime(geteld["tht"]).dt.date,
+                "klaar": geteld["aantal"] - geteld["code"].map(onaf_batch).fillna(0),
+                "bijna_klaar": geteld["code"].map(onaf_batch).fillna(0),
+                "mist": geteld["code"].map(_mist)})
         nummers = [logica.romeins(n) for n in range(1, 13)]
-        telling = st.data_editor(rijen, num_rows="dynamic", hide_index=True, use_container_width=True, key="telling",
-                                 column_config={
+        telling = st.data_editor(rijen.reset_index(drop=True), num_rows="dynamic", hide_index=True,
+                                 use_container_width=True, key="telling", column_config={
                                      "smaak": st.column_config.SelectboxColumn("Smaak", options=list(producten["naam"]), required=True),
                                      "batch": st.column_config.SelectboxColumn("Batch", options=nummers, required=True),
                                      "tht": st.column_config.DateColumn("THT", format="DD-MM-YYYY"),
-                                     "aantal": st.column_config.NumberColumn("Flessen", min_value=0, step=1, required=True)})
-        st.caption("Flessen van twee batches van één smaak? Eén regel per batch: voeg een regel toe (+ onderaan de tabel). "
-                   "Verkopen gaan eerst uit de kortste THT; zonder THT eerst uit het laagste batchnummer.")
+                                     "klaar": st.column_config.NumberColumn("Klaar", min_value=0, step=1, default=0),
+                                     "bijna_klaar": st.column_config.NumberColumn("Bijna klaar", min_value=0, step=1, default=0),
+                                     "mist": st.column_config.MultiselectColumn("Wat mist er (bij bijna klaar)", options=REDENEN)})
+        st.caption("Twee batches van één smaak? Eén regel per batch (+ onderaan). Verkopen gaan eerst uit de kortste THT, "
+                   "zonder THT uit het laagste batchnummer. Afgewerkte flessen meld je daarna bij 🛠️ Bijna klaar.")
         if st.button("Telling opslaan", type="primary"):
-            t = telling.dropna(subset=["smaak", "batch"])
+            t = telling.dropna(subset=["smaak", "batch"]).copy()
             t = t[t["batch"].astype(str).str.strip() != ""]
+            t["klaar"] = t["klaar"].fillna(0).astype(int)
+            t["bijna_klaar"] = t["bijna_klaar"].fillna(0).astype(int)
             dubbel = t.duplicated(["smaak", "batch"]).any()
             ontbreekt = sorted(set(producten["naam"]) - set(t["smaak"]))
-            productie = set(batches.loc[~batches["is_beginvoorraad"].astype(bool) & (pd.to_datetime(
-                batches["productiedatum"]).dt.date >= teldatum), "code"])
+            productie_na = set(batches.loc[~batches["is_beginvoorraad"].astype(bool) & (pd.to_datetime(
+                batches["productiedatum"]).dt.date > teldatum), "code"])
             botst = [logica.batchcode(r.smaak, r.batch) for r in t.itertuples()
-                     if logica.batchcode(r.smaak, r.batch) in productie]
+                     if logica.batchcode(r.smaak, r.batch) in productie_na]
             if t.empty or dubbel:
                 st.error("Vul per regel smaak en batch in, en gebruik elke combinatie maar één keer.")
             elif botst:
@@ -573,11 +747,13 @@ def pagina_voorraad():
             else:
                 st.session_state.pop("telling_toch", None)
                 sku_van = {v: k for k, v in NAAM.items()}
-                codes = {}
+                productie_codes = set(batches.loc[~batches["is_beginvoorraad"].astype(bool), "code"])
+                codes = set()
                 for r in t.itertuples():
                     code = logica.batchcode(r.smaak, r.batch)
-                    codes[code] = True
-                    velden = {"sku": sku_van[r.smaak], "aantal": int(r.aantal or 0), "productiedatum": teldatum,
+                    codes.add(code)
+                    totaal = int(r.klaar) + int(r.bijna_klaar)
+                    velden = {"sku": sku_van[r.smaak], "aantal": totaal, "productiedatum": teldatum,
                               "tht": r.tht if pd.notna(r.tht) else None, "status": "vrijgegeven",
                               "is_beginvoorraad": True, "notitie": f"Voorraadtelling {teldatum:%d-%m-%Y}"}
                     hit = batches[batches["code"] == code]
@@ -585,21 +761,36 @@ def pagina_voorraad():
                         db.voeg_toe("batches", {"code": code, **velden})
                     elif bool(hit.iloc[0]["is_beginvoorraad"]):
                         db.wijzig("batches", int(hit.iloc[0]["id"]), velden)
-                    else:  # al gelogde productie (vóór teldatum telt die als 0): getelde flessen als correctie erbij
-                        if velden["tht"]:
-                            db.wijzig("batches", int(hit.iloc[0]["id"]), {"tht": velden["tht"]})
-                        if int(r.aantal or 0):
-                            db.voeg_toe("voorraad_mutaties", {"datum": teldatum, "sku": velden["sku"], "batch_code": code,
-                                                              "aantal": int(r.aantal), "reden": "correctie",
-                                                              "notitie": f"Voorraadtelling {teldatum:%d-%m-%Y}"})
-                # Oude beginvoorraad (START-…, of batches die niet meer geteld zijn) op 0
+                    elif totaal:  # gelogde productie van vóór de teldatum telt als 0: getelde flessen als correctie erbij
+                        db.voeg_toe("voorraad_mutaties", {"datum": teldatum, "sku": velden["sku"], "batch_code": code,
+                                                          "aantal": totaal, "reden": "correctie",
+                                                          "notitie": f"Voorraadtelling {teldatum:%d-%m-%Y}"})
+                # 'Bijna klaar' van de vorige telling vervangen door deze telling
+                weg = set()
+                for r in (OPEN_AFWERKING.itertuples() if not OPEN_AFWERKING.empty else []):
+                    if r.batch_code not in productie_codes or r.batch_code in codes:
+                        db.verwijder("afwerking", int(r.id))
+                        weg.add(int(r.id))
+                # Vorige telling en START-batches die niet meer geteld zijn: weg (wijzigingen staan in de audittrail).
+                # Wordt er nog naar verwezen (mutaties, afgeronde afwerking), dan op 0 zetten.
+                verwezen = set(mutaties["batch_code"].dropna()) | (
+                    set(AFWERKING.loc[~AFWERKING["id"].isin(weg), "batch_code"].dropna()) if not AFWERKING.empty else set())
                 for r in batches[batches["is_beginvoorraad"].astype(bool)].itertuples():
-                    if r.code not in codes and r.aantal:
-                        db.wijzig("batches", int(r.id), {"aantal": 0})
+                    if r.code not in codes:
+                        if r.code in verwezen:
+                            db.wijzig("batches", int(r.id), {"aantal": 0})
+                        else:
+                            db.verwijder("batches", int(r.id))
+                for r in t[t["bijna_klaar"] > 0].itertuples():
+                    db.voeg_toe("afwerking", {"datum": teldatum, "sku": sku_van[r.smaak],
+                                              "batch_code": logica.batchcode(r.smaak, r.batch),
+                                              "aantal": int(r.bijna_klaar), "redenen": list(r.mist or []) or ["Anders"],
+                                              "afgerond": False, "notitie": f"Voorraadtelling {teldatum:%d-%m-%Y}"})
                 db.upsert("instellingen", {"sleutel": "startdatum_voorraad", "waarde": teldatum.isoformat()})
                 ververs()
-                st.session_state["flash"] = ("success", f"Telling opgeslagen: {int(t['aantal'].sum())} flessen in "
-                                                        f"{len(t)} batches. Verkopen tellen vanaf {teldatum:%d-%m-%Y}.")
+                st.session_state["flash"] = ("success", f"Telling opgeslagen: {int(t['klaar'].sum())} klaar en "
+                                                        f"{int(t['bijna_klaar'].sum())} bijna klaar. Verkopen tellen vanaf "
+                                                        f"{teldatum + timedelta(days=1):%d-%m-%Y}.")
                 st.rerun()
     if (TOEWIJZING["batch"] == "ONBEKEND").any():
         st.warning("Er zijn verkopen waarvoor geen voorraad was. Voer de ontbrekende batch in onder Productie, "
@@ -1028,7 +1219,7 @@ def pagina_kosten():
     else:
         kb["smaak"] = kb["sku"].map(NAAM)
         st.dataframe(kb[["code", "smaak", "productiedatum", "aantal", "direct", "direct_per_fles", "algemeen_per_fles",
-                         "kostprijs_per_fles", "flessen_per_liter"]], hide_index=True, use_container_width=True,
+                         "kostprijs_per_fles"]], hide_index=True, use_container_width=True,
                      column_config={
                          "code": "Batch", "smaak": "Smaak", "productiedatum": "Geproduceerd", "aantal": "Flessen",
                          "direct": st.column_config.NumberColumn("Kosten voor deze batch", format="€ %.2f"),
@@ -1036,8 +1227,7 @@ def pagina_kosten():
                          "algemeen_per_fles": st.column_config.NumberColumn("+ Algemeen/fles", format="€ %.2f",
                                                                             help="Productkosten zonder batch (flessen, doppen, "
                                                                                  "etiketten), verdeeld over alle geproduceerde flessen"),
-                         "kostprijs_per_fles": st.column_config.NumberColumn("Kostprijs/fles", format="€ %.2f"),
-                         "flessen_per_liter": st.column_config.NumberColumn("Flessen per liter", format="%.1f")})
+                         "kostprijs_per_fles": st.column_config.NumberColumn("Kostprijs/fles", format="€ %.2f")})
         st.caption("Koppel ingrediënten-facturen aan een batch (formulier hierboven) om de verschillen tussen batches te zien.")
 
 
