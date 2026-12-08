@@ -15,7 +15,9 @@ from vini import bronnen, logica
 from vini.db import LokaleDB, SupabaseDB
 from vini.demo import demo_startdata, demo_verkopen
 
-st.set_page_config(page_title="Vini Cockpit", page_icon="🫒", layout="wide")
+ASSETS = Path(__file__).parent / "assets"
+st.set_page_config(page_title="Vini Cockpit", page_icon=str(ASSETS / "icoon.png"), layout="wide")
+st.logo(str(ASSETS / "logo.png"), icon_image=str(ASSETS / "icoon.png"), size="large")
 
 KANAAL_KLEUR = {"webshop": "#C4161C", "retailer": "#5B0A63", "groothandel": "#6B3A08", "zakelijk": "#2F6B4F",
                 "overig": "#888780", "eigen mutatie": "#B5A642"}
@@ -34,7 +36,8 @@ def geheim(naam: str) -> str:
 # ---------------------------------------------------------------------------
 
 if geheim("APP_WACHTWOORD") and not st.session_state.get("binnen"):
-    st.title("🫒 Vini Cockpit")
+    st.image(str(ASSETS / "logo.png"), width=160)
+    st.title("Cockpit")
     ww = st.text_input("Wachtwoord", type="password")
     if ww:
         if ww == geheim("APP_WACHTWOORD"):
@@ -171,7 +174,6 @@ def haal_verkopen(demo: bool, versie: int, concepten: bool) -> tuple[pd.DataFram
 
 
 with st.sidebar:
-    st.markdown("### 🫒 Vini Cockpit")
     if DEMO:
         st.warning("Demo-modus: verzonnen data, opgeslagen in een lokaal bestand.", icon="🧪")
     csv = st.file_uploader("Shopify-export toevoegen", type="csv",
