@@ -186,7 +186,7 @@ def _getal(x) -> float:
     return float(m.group(0).replace(",", ".")) if m else 0.0
 
 
-def moneybird_api(token: str, administratie_id: str = "", concepten: bool = True) -> pd.DataFrame:
+def moneybird_api(token: str, administratie_id: str = "", concepten: bool = False) -> pd.DataFrame:
     h = {"Authorization": f"Bearer {token}"}
     if not administratie_id:
         r = requests.get(f"{MB}/administrations.json", headers=h, timeout=20)
