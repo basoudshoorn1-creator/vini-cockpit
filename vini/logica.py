@@ -8,7 +8,7 @@ from datetime import date, timedelta
 
 import pandas as pd
 
-KANALEN = ["webshop", "retailer", "groothandel", "overig"]
+KANALEN = ["webshop", "retailer", "groothandel", "zakelijk", "overig"]
 
 
 # ---------------------------------------------------------------------------
@@ -292,6 +292,10 @@ def uit_romeins(tekst: str) -> int | None:
 def batchcode(smaak: str, nummer: str) -> str:
     """'III' + Umami -> 'Umami III'. Codes moeten uniek zijn over alle smaken heen."""
     nummer = str(nummer).strip()
+    if nummer.isdigit() and 0 < int(nummer) < 40:  # '4' -> 'IV'
+        nummer = romeins(int(nummer))
+    if nummer.lower().startswith(smaak.lower() + " "):  # 'Spicy IV' ingetypt
+        nummer = nummer[len(smaak) + 1:].strip()
     return f"{smaak} {nummer.upper()}" if uit_romeins(nummer) else nummer
 
 
@@ -577,7 +581,7 @@ def verpakkingen(regels: pd.DataFrame, vanaf: date, tot: date) -> dict:
         uit["webshop_1"] = int((n % 3 == 1).sum())
         uit["webshop_2"] = int((n % 3 == 2).sum())
         uit["pakket"] += len(n)
-    b2b = r[r["kanaal"].isin(["retailer", "groothandel"]) & r["sku"].notna()]
+    b2b = r[r["kanaal"].isin(["retailer", "groothandel", "zakelijk"]) & r["sku"].notna()]
     if not b2b.empty:
         per_order = b2b.groupby("order_id")["aantal"].sum()
         dozen = int(sum(-(-int(round(x)) // 12) for x in per_order if x > 0))
