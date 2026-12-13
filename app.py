@@ -438,8 +438,8 @@ def pagina_productie():
         afdichting = c[1].checkbox("Afdichting getest")
         label = c[2].checkbox("Label correct")
         allergenen = c[3].checkbox("Allergenen vermeld")
-        grondstoffen = st.text_area("Grondstoffen & lotnummers (traceerbaarheid)", height=80,
-                                    placeholder="bijv. olijfolie – leverancier X – lot 2411A; azijn – lot …")
+        grondstoffen = st.text_input("Grondstoffen & lotnummers (traceerbaarheid)",
+                                     placeholder="bijv. olijfolie – leverancier X – lot 2411A; azijn – lot …")
         maatregel = st.text_input("Corrigerende maatregel (indien nodig)")
 
         st.markdown("**Klaar voor verkoop?**")
