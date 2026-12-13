@@ -207,8 +207,12 @@ with st.sidebar:
 
 REGELS = logica.verrijk(ruw, producten, kanalen, list(batches["code"]), INST.get("bundels") or {})
 FLESSEN = REGELS[REGELS["sku"].notna()].copy()
+# Facturen die je al zelf van de voorraad hebt gehaald (bijv. vóór een telling): niet nog eens afboeken
+NEGEER = {str(x) for x in (INST.get("voorraad_negeer_facturen") or [])}
+_voor_voorraad = (FLESSEN[~FLESSEN["mb_id"].astype(str).isin(NEGEER)] if NEGEER and "mb_id" in FLESSEN
+                  else FLESSEN)
 FLESSEN["smaak"] = FLESSEN["sku"].map(NAAM)
-B, TOEWIJZING = logica.verdeel_batches(FLESSEN, batches, mutaties, STARTDATUM)
+B, TOEWIJZING = logica.verdeel_batches(_voor_voorraad, batches, mutaties, STARTDATUM)
 VOORRAAD = logica.voorraad_per_sku(B)
 SNELHEID = logica.verkoopsnelheid(FLESSEN)
 
@@ -403,8 +407,10 @@ def pagina_productie():
 
     volgende = {s_: logica.romeins(logica.hoogste_batchnummer(batches.loc[batches["sku"] == s_, "code"]) + 1)
                 for s_ in producten["sku"]}
+    st.subheader("Nieuwe batch (bottelen)")
+    met_foto = st.toggle("pH-foto toevoegen (optioneel)", key="batch_met_foto",
+                         help="Kan ook later, in de batchlog hieronder.")
     with st.form("nieuwe_batch", clear_on_submit=True):
-        st.subheader("Nieuwe batch (bottelen)")
         c = st.columns(4)
         sku = c[0].selectbox("Smaak", producten["sku"], format_func=NAAM.get)
         nummer = c[1].text_input("Batchnummer (zoals op de fles)", placeholder="leeg = volgende van deze smaak",
@@ -419,8 +425,8 @@ def pagina_productie():
                                value=0.0, format="%.2f")
         kalibratie = c[2].checkbox("pH-meter vandaag gekalibreerd", help="CCP 1: meten met een gekalibreerde meter.")
         uitvoerder = c[3].text_input("Uitvoerder (geldt als paraaf)")
-        foto = st.file_uploader("Foto van de pH-meter (bewijs)", type=["jpg", "jpeg", "png", "heic", "webp"],
-                                help="Op je telefoon kun je direct een foto maken.")
+        foto = st.file_uploader("Foto van de pH-meter (optioneel)", type=["jpg", "jpeg", "png", "heic", "webp"],
+                                help="Op je telefoon kun je direct een foto maken.") if met_foto else None
 
         st.markdown("**Hygiëne en controles (CCP 2–5)**")
         c = st.columns(3)
@@ -450,6 +456,8 @@ def pagina_productie():
         code = logica.batchcode(NAAM[sku], nummer.strip().upper() or volgende[sku]).strip()
         if code in set(batches["code"]):
             fouten.append(f"Batchcode {code} bestaat al.")
+        if not logica.uit_romeins(code.split()[-1] if code else ""):
+            fouten.append(f"Batchnummer '{nummer}' snap ik niet. Gebruik een getal of Romeins nummer (bijv. 4 of IV).")
         if aantal <= 0:
             fouten.append("Vul het aantal flessen in.")
         if ph <= 0:
@@ -501,7 +509,7 @@ def pagina_productie():
             else:
                 st.session_state["flash"] = ("success", f"Batch {code} vastgelegd: {aantal} flessen {NAAM[sku]} erbij"
                                                         + (f", waarvan {onaf} bijna klaar." if onaf else ".")
-                                                        + ("" if fotopad else " Nog geen pH-foto: voeg die toe in de batchlog."))
+                                                        + ("" if fotopad else " Geen pH-foto (optioneel, kan later in de batchlog)."))
             st.rerun()
 
     if "flash" in st.session_state:
@@ -1534,10 +1542,20 @@ def pagina_instellingen():
     ph_max = c[3].number_input("Max. pH", value=PH_MAX, step=0.1)
     concepten = st.toggle("Conceptfacturen uit Moneybird meetellen", value=bool(INST.get("concepten_meetellen", False)),
                           help="Aan: een order telt mee (voorraad en sales) zodra je de conceptfactuur maakt.")
+    mbf = (REGELS[(REGELS["bron"] == "factuur")].dropna(subset=["mb_id"]) if "mb_id" in REGELS
+           else pd.DataFrame(columns=["mb_id", "order_id"]))
+    opties = {}
+    for (mid, oid), g in mbf.groupby(["mb_id", "order_id"]):
+        soort = "concept" if str(oid).startswith("concept-") else f"factuur {oid}"
+        opties[str(mid)] = f"{g['klant'].iloc[0]} · {soort} · {g['datum'].min():%d-%m-%Y} · {g.loc[g['sku'].notna(), 'aantal'].sum():.0f} fl."
+    negeer = st.multiselect("Facturen niet van de voorraad afboeken", list(opties) + [x for x in NEGEER if x not in opties],
+                            default=sorted(NEGEER), format_func=lambda x: opties.get(x, f"conceptfactuur (Moneybird-id {x})"),
+                            help="Voor een factuur waarvan je de flessen al zelf van de voorraad hebt gehaald "
+                                 "(bijv. vóór je telde). Telt nog wel mee in sales en marges.")
     if st.button("Kosten opslaan"):
         for sleutel, waarde in [("shopify_fee_pct", fee_pct), ("shopify_fee_vast", fee_vast),
                                 ("verzendkosten_webshop", verzend), ("ph_max", ph_max),
-                                ("concepten_meetellen", concepten)]:
+                                ("concepten_meetellen", concepten), ("voorraad_negeer_facturen", negeer)]:
             db.upsert("instellingen", {"sleutel": sleutel, "waarde": waarde})
         ververs()
         st.rerun()
