@@ -230,9 +230,9 @@ def moneybird_api(token: str, administratie_id: str = "", concepten: bool = Fals
                     "order_id": f"concept-{f.get('id')}" if concept else f.get("invoice_id"),
                     "omschrijving": d.get("description") or "", "sku_veld": "",
                     "aantal": aantal, "omzet_excl": excl, "omzet_incl": excl * (1 + BTW_VOEDING),
-                    "klant_id": klant,
+                    "klant_id": klant, "mb_id": str(f.get("id") or ""),
                 })
         if len(facturen) < 100:
             break
         pagina += 1
-    return pd.DataFrame(rijen, columns=KOLOMMEN) if rijen else _leeg()
+    return pd.DataFrame(rijen, columns=[*KOLOMMEN, "mb_id"]) if rijen else _leeg()
