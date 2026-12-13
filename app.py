@@ -600,29 +600,31 @@ def pagina_productie():
                               format_func=lambda v: "Status" if v == "status" else CORRIGEERBAAR[v][0], key="corr_veld")
         soort = "status" if veld == "status" else CORRIGEERBAAR[veld][1]
         oud = rij.get(veld)
+        kw = f"corr_w_{keuze}_{veld}"  # eigen sleutel per veld: geen oude waarde van een ander veld meenemen
         if soort == "status":
-            nieuw = c[1].selectbox("Nieuwe status", ["vrijgegeven", "quarantaine", "vernietigd"], key="corr_w")
+            nieuw = c[1].selectbox("Nieuwe status", ["vrijgegeven", "quarantaine", "vernietigd"], key=kw)
         elif soort == "getal":
-            nieuw = int(c[1].number_input("Nieuwe waarde", min_value=0, step=1, value=int(oud or 0), key="corr_w"))
+            nieuw = int(c[1].number_input("Nieuwe waarde", min_value=0, step=1, value=int(oud or 0), key=kw))
         elif soort == "ph":
             nieuw = float(c[1].number_input("Nieuwe waarde", min_value=0.0, max_value=14.0, step=0.01,
-                                            value=float(oud or 0), format="%.2f", key="corr_w"))
+                                            value=float(oud or 0), format="%.2f", key=kw))
         elif soort == "datum":
             nieuw = c[1].date_input("Nieuwe datum", value=pd.to_datetime(oud).date() if pd.notna(oud) else date.today(),
-                                    format="DD-MM-YYYY", key="corr_w")
+                                    format="DD-MM-YYYY", key=kw)
         elif soort == "janee":
-            nieuw = c[1].radio("Nieuwe waarde", [True, False], format_func=lambda v: "Ja" if v else "Nee",
-                               horizontal=True, key="corr_w")
+            nieuw = c[1].selectbox("Nieuwe waarde", ["Ja", "Nee"], index=1 if oud is True else 0, key=kw) == "Ja"
         elif soort == "wissel":
-            nieuw = c[1].selectbox("Nieuwe waarde", SKU_WISSEL, key="corr_w")
+            nieuw = c[1].selectbox("Nieuwe waarde", SKU_WISSEL, key=kw)
         else:
-            nieuw = c[1].text_input("Nieuwe waarde", value="" if oud is None or pd.isna(oud) else str(oud), key="corr_w")
+            nieuw = c[1].text_input("Nieuwe waarde", value="" if oud is None or pd.isna(oud) else str(oud), key=kw)
         door = c[2].text_input("Door", key="corr_door")
         reden = st.text_input("Reden van de wijziging", key="corr_reden",
                               placeholder="bijv. tikfout aantal, batch vrijgegeven na hermeting pH 3,6")
         if st.button("Wijziging vastleggen", type="primary"):
             if not reden.strip() or not door.strip():
                 st.error("Vul in wie het wijzigt en waarom.")
+            elif str(nieuw) == str(oud):
+                st.error("De nieuwe waarde is gelijk aan de huidige. Er is niets gewijzigd.")
             else:
                 def _txt(v):
                     if v is None or (not isinstance(v, (list, dict)) and pd.isna(v)):
